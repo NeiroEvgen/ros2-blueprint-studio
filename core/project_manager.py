@@ -16,17 +16,6 @@ def tuple_constructor(loader, node):
     return tuple(loader.construct_sequence(node))
 yaml.add_constructor('tag:yaml.org,2002:python/tuple', tuple_constructor, Loader=yaml.SafeLoader)
 
-try:
-    from nodes.templates import PYTHON_TEMPLATES, CPP_TEMPLATES
-except ImportError:
-    PYTHON_TEMPLATES = {}; CPP_TEMPLATES = {}
-
-# Generic short names -> concrete template names
-KEY_MAPPING = {
-    "timer": "Timer", "pub": "Publisher", "sub": "Subscriber",
-    "trigger": "Subscriber", "action": "ActionClient", "client": "ActionClient", "service": "Service"
-}
-
 
 # CMake zones and generation live in core.generators.build_generator (re-exported for compatibility)
 from core.generators.build_generator import (  # noqa: F401
@@ -295,8 +284,6 @@ class ProjectManager:
             self.last_warnings.append(issue.message)
             logging.warning(issue.message)
 
-    def _resolve_cmake_user_block(self, cmake_path, new_auto):
-        return build_generator.resolve_user_block(cmake_path, new_auto)
 
     def _generate_cpp_build_files(self, src_dir, created_files):
         return build_generator.generate_cpp_build_files(src_dir, created_files)
@@ -567,15 +554,7 @@ class ProjectManager:
             log_callback(f"Sync: Added ports to {incoming_name}")
             target_node.update()
 
-    # ==========================================
-    #               HELPERS
-    # ==========================================
-    def _get_nodes_iterable(self, session_data):
-        nodes = session_data.get('nodes', [])
-        if isinstance(nodes, dict): return nodes.values()
-        return nodes
-    
-    
+
     def _backup_dynamic_ports(self, graph):
         for node in graph.all_nodes():
             try:

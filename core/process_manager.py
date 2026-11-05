@@ -69,15 +69,6 @@ class ProcessManager:
         log(f"Started node '{node_name}'")
         return True
 
-    def stop_node(self, node_name, status_callback=None):
-        def log(m):
-            if status_callback: status_callback(m)
-        info = self.processes.get(node_name)
-        container = self._container(log) if info else None
-        if container is None:
-            return
-        self._kill(container, info)
-        log(f"Stopped node '{node_name}'")
 
     @staticmethod
     def _kill(container, info):

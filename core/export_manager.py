@@ -5,7 +5,7 @@ import re
 
 class ExportManager:
     @staticmethod
-    def export_to_portable_package(project_path, include_gui=False):
+    def export_to_portable_package(project_path):
         """
         Creates an archive with a ready-to-run Docker container.
         Follows a (logically) multi-stage layout for building the ROS 2 workspace.

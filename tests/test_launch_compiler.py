@@ -163,8 +163,3 @@ class TestLayering:
         import core.generators.launch_generator as m
         src = open(m.__file__, encoding="utf8").read()
         assert "ui." not in src and "PyQt" not in src and "PySide" not in src
-
-    def test_ui_shim_reexports_same_class(self):
-        from ui.launch_compiler import LaunchCompiler as A
-        from core.generators.launch_generator import LaunchCompiler as B
-        assert A is B

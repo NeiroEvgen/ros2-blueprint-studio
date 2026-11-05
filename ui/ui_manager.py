@@ -439,6 +439,3 @@ class UiManager:
         act = menu.addAction(t("palette.unstar") if starred else t("palette.star"))
         act.triggered.connect(lambda: self.toggle_palette_favorite(node_id))
         menu.exec(self.node_palette.mapToGlobal(pos))
-
-    def create_palette(self, callback):
-        self.node_palette.itemDoubleClicked.connect(callback)

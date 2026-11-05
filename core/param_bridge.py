@@ -31,7 +31,6 @@ LIFECYCLE_TRANSITIONS = ("configure", "cleanup", "activate", "deactivate", "shut
 # rcl_interfaces/msg/ParameterType
 TYPE_NAMES = {0: "not_set", 1: "bool", 2: "int", 3: "double", 4: "string", 5: "byte_array",
               6: "bool_array", 7: "int_array", 8: "double_array", 9: "string_array"}
-TYPE_IDS = {v: k for k, v in TYPE_NAMES.items()}
 _VALUE_FIELDS = {1: "bool_value", 2: "integer_value", 3: "double_value", 4: "string_value",
                  5: "byte_array_value", 6: "bool_array_value", 7: "integer_array_value",
                  8: "double_array_value", 9: "string_array_value"}

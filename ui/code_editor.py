@@ -1,5 +1,4 @@
 from PySide6 import QtWidgets, QtGui, QtCore
-from core.i18n import t
 from ui.fonts import mono_font
 
 # === 1. SYNTAX HIGHLIGHTER ===
@@ -178,39 +177,6 @@ class CodeEditor(QtWidgets.QPlainTextEdit):
             extraSelections.append(selection)
         self.setExtraSelections(extraSelections)
 
-# === 4. DIALOG ===
-class AdvancedCodeDialog(QtWidgets.QDialog):
-    def __init__(self, code, language='python', parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(t("ed.title", language=language))
-        self.resize(1000, 700)
-        
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(0,0,0,0)
-        
-        # toolbar
-        toolbar = QtWidgets.QFrame()
-        toolbar.setStyleSheet("background: #333; height: 40px;")
-        toolbar_layout = QtWidgets.QHBoxLayout(toolbar)
-        
-        lbl = QtWidgets.QLabel(t("ed.editing", language=language.upper()))
-        lbl.setStyleSheet("color: white; font-weight: bold;")
-        toolbar_layout.addWidget(lbl)
-        toolbar_layout.addStretch()
-        
-        btn_save = QtWidgets.QPushButton(t("ed.save_close"))
-        btn_save.setStyleSheet("background: #2e7d32; color: white; padding: 5px 15px; border: none;")
-        btn_save.clicked.connect(self.accept)
-        toolbar_layout.addWidget(btn_save)
-        
-        layout.addWidget(toolbar)
-        
-        self.editor = CodeEditor(mode=language)
-        self.editor.setPlainText(code)
-        layout.addWidget(self.editor)
-        
-    def get_code(self):
-        return self.editor.toPlainText()
 
 # === Highlight mode by file name ===
 def mode_for_path(path):

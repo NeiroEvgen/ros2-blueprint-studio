@@ -215,13 +215,6 @@ class ParamRow(QtWidgets.QWidget):
             self.slider.setValue(self._to_slider(value))
             self.slider.blockSignals(False)
 
-    def displayed(self):
-        w = self.value_widget
-        if isinstance(w, QtWidgets.QCheckBox):
-            return w.isChecked()
-        if isinstance(w, QtWidgets.QLineEdit):
-            return w.text()
-        return snap(self.info, w.value())
 
     def revert_display(self):
         self._show(self.confirmed)

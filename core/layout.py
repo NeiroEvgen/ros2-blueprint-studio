@@ -38,7 +38,6 @@ class ProjectLayout:
     docker = property(lambda s: os.path.join(s.root, "docker"))
     blueprint = property(lambda s: os.path.join(s.root, ".blueprint"))
     state_file = property(lambda s: os.path.join(s.blueprint, "state.yaml"))
-    config_file = property(lambda s: os.path.join(s.root, "project_config.json"))
     backup_root = property(lambda s: os.path.join(s.blueprint, "legacy_backup"))
 
     def code_dir(self, language: str) -> str:

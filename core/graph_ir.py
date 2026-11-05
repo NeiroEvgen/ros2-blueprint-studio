@@ -18,7 +18,6 @@ CPP, PYTHON = "cpp", "python"
 LANGUAGES = (CPP, PYTHON)
 
 _GROUP_TYPES = ("ros.nodes.RosGroup", "ros.nodes.RosGroupNode")
-_INTERNAL_PREFIX = "ros.nodes.internal."
 
 
 # ---------------------------------------------------------------- node classification
@@ -43,10 +42,6 @@ def is_group(node: dict) -> bool:
     return node_type(node) in _GROUP_TYPES
 
 
-def is_internal(node: dict) -> bool:
-    return node_type(node).startswith(_INTERNAL_PREFIX)
-
-
 def partition_by_language(flat_nodes: List[dict], default: str) -> Dict[str, List[dict]]:
     """
     flat_nodes: the result of node_sources.flatten_nodes ([{'node':..., 'namespace':..., ...}]).
@@ -68,15 +63,6 @@ def project_languages(project_type: str) -> Tuple[str, ...]:
 
 def default_language(project_type: str) -> str:
     return CPP if project_type in (CPP, "mixed") else PYTHON
-
-
-# ---------------------------------------------------------------- session access
-def nodes_as_dict(session: dict) -> Dict[str, dict]:
-    """{id: node} whether the session holds a list or a dict."""
-    nodes = session.get("nodes", {})
-    if isinstance(nodes, dict):
-        return nodes
-    return {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
 
 
 def _node_items(session: dict):

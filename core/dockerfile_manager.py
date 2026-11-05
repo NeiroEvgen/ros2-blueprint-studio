@@ -25,7 +25,7 @@ Structure of a managed Dockerfile:
 The AUTO block is fully owned by the dependency resolver (core/generators/
 dependency_resolver.py) and is regenerated on every save_project — hand edits
 inside it will be overwritten. The MANUAL block is fully owned by the Library
-tab (via add_manual_library / remove_manual_library) and is never touched by
+tab (via add_manual_library) and is never touched by
 the auto-generation step. This split lets graph-driven deps and user-added
 libraries coexist without clobbering each other.
 """
@@ -170,13 +170,6 @@ class DockerfileManager:
         with open(self.path, "w", encoding="utf-8") as f:
             f.write(new_content)
 
-    def remove_manual_library(self, kind: str, package: str):
-        auto_apt, auto_pip = self.read_auto_summary()
-        libs = [l for l in self.read_manual_libraries() if l != (kind, package)]
-        manual_lines = self._manual_lines_from_libs(libs)
-        new_content = self._compose(auto_apt, auto_pip, manual_lines)
-        with open(self.path, "w", encoding="utf-8") as f:
-            f.write(new_content)
 
     def ensure_exists(self):
         """Creates a minimal Dockerfile if the project doesn't have one yet."""

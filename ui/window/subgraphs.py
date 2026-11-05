@@ -39,7 +39,7 @@ class SubgraphsMixin:
             except Exception as e:
                 self.system_log(t("log.delete_error", error=e))
 
-        self._refresh_container_counts() if hasattr(self, '_refresh_container_counts') else None
+        self._refresh_container_counts()
 
     def enter_subgraph(self, group_node):
         self.current_subgraph = group_node

@@ -60,17 +60,6 @@ class DepSet:
             getattr(self, f).update(getattr(other, f))
         return self
 
-    def as_dict(self):
-        return {
-            "apt": sorted(self.apt),
-            "pip": sorted(self.pip),
-            "cmake_find": sorted(self.cmake_find),
-            "cmake_link": sorted(self.cmake_link),
-            "xml_depend": sorted(self.xml_depend),
-            "local": sorted(self.local),
-            "unknown": sorted(self.unknown),
-        }
-
 
 class DependencyResolver:
     def __init__(self, registry_path=_REGISTRY_PATH):

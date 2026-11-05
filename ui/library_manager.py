@@ -5,28 +5,6 @@ from core.i18n import t
 from ui.fonts import MONO_CSS
 
 
-
-class _InstallWorker(QThread):
-    log_line = Signal(str)
-    done = Signal(bool)
-
-    def __init__(self, docker_manager, pkg_name, pkg_type):
-        super().__init__()
-        self.docker_manager = docker_manager
-        self.pkg_name = pkg_name
-        self.pkg_type = pkg_type
-
-    def run(self):
-        try:
-            ok = self.docker_manager.install_package(
-                self.pkg_name, self.pkg_type,
-                output_callback=lambda m: self.log_line.emit(m)
-            )
-            self.done.emit(bool(ok))
-        except Exception as e:
-            self.log_line.emit(t("lib.error", error=e))
-            self.done.emit(False)
-
 class _RebuildWorker(QThread):
     """Rebuilds the project image (after editing the Dockerfile) in the background."""
     log = Signal(str)

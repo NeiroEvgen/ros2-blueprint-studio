@@ -4,7 +4,6 @@ from .templates import PYTHON_TEMPLATES, CPP_TEMPLATES, template_name
 
 # colours
 EXEC_COLOR = (255, 255, 255) # white for logic
-DATA_COLOR = (100, 100, 100)
 # service ports (client -> server); the nodes themselves: server orange, client pink
 SRV_COLOR = (255, 200, 40)
 SRV_SERVER_NODE_COLOR = (200, 100, 20)
@@ -57,34 +56,9 @@ class RosNodeBase(BaseNode):
         else:
             self.create_property('code_content', raw_code, widget_type=0)
 
-    
+
     def add_exec_input(self, name='ExecIn'):
         return self.add_input(name, color=EXEC_COLOR, display_name=True)
 
     def add_exec_output(self, name='ExecOut'):
         return self.add_output(name, color=EXEC_COLOR, display_name=True)
-
-    def get_template_data(self):
-        c_name = self.get_property('class_name')
-        n_name = self.get_property('node_name')
-        final_class_name = c_name if c_name else n_name.replace(" ", "_")
-        
-        is_cpp_id = 'cpp' in self.type_
-        is_cpp_class = self.__class__.__name__.startswith('Cpp')
-        lang = 'cpp' if (is_cpp_id or is_cpp_class) else 'python'
-
-        data = {
-            'language': lang,
-            'name': n_name,
-            'topic': self.get_property('topic_name'),
-            'class_name': final_class_name,
-            'template_key': self.get_property('template_key'),
-            'code': self.get_property('code_content')
-        }
-        
-        if self.has_property('interval'):
-            data['interval'] = self.get_property('interval')
-        if self.has_property('message'):
-            data['message'] = self.get_property('message')
-            
-        return data

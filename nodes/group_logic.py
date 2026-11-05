@@ -45,8 +45,6 @@ class RosGroupNode(BaseNode):
             main_win.enter_subgraph(self)
         super(RosGroupNode, self).on_mouse_double_clicked(pos)
 
-    def get_template_data(self):
-        return None 
 
 # === 1.1. TERMINAL CLASSES (border ports) ===
 class SubGraphInputNode(BaseNode):
@@ -255,24 +253,6 @@ def fix_group_after_load(graph, loaded_nodes):
         # update the colour
         grp.set_color(40, 40, 40)
 
-# === 4. VISIBILITY TOGGLE ===
-def toggle_group_visibility(graph, group_node):
-    internal_ids = group_node.get_property('internal_nodes')
-    if not internal_ids: return
-    
-    new_state = not group_node.get_property('is_expanded')
-    group_node.set_property('is_expanded', new_state)
-    
-    # find nodes by id
-    all_nodes = {n.id: n for n in graph.all_nodes()}
-    
-    for nid in internal_ids:
-        if nid in all_nodes:
-            node = all_nodes[nid]
-            if hasattr(node, 'view'):
-                node.view.setVisible(new_state)
-            
-    group_node.set_color(80, 80, 80) if new_state else group_node.set_color(40, 40, 40)
 
 def dissolve_group(graph, group_node):
     """

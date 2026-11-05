@@ -101,68 +101,6 @@ class WorkspaceManager:
 
     # --- FILE GENERATORS ---
 
-    @staticmethod
-    def _create_package_xml(path, name):
-        content = f"""<?xml version="1.0"?>
-<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
-<package format="3">
-  <name>{name}</name>
-  <version>0.1.0</version>
-  <description>Created with ROS2 Blueprint Studio</description>
-  <maintainer email="user@todo.todo">User</maintainer>
-  <license>TODO</license>
-
-  <buildtool_depend>ament_cmake</buildtool_depend>
-
-  <depend>rclcpp</depend>
-  <depend>rclpy</depend>
-  <depend>std_msgs</depend>
-  <depend>geometry_msgs</depend>
-  <depend>sensor_msgs</depend>
-
-  <export>
-    <build_type>ament_cmake</build_type>
-  </export>
-</package>
-"""
-        with open(os.path.join(path, "package.xml"), "w", encoding='utf-8') as f:
-            f.write(content)
-
-    @staticmethod
-    def _create_cmakelists(path, name):
-        # hybrid CMake supporting both C++ and Python scripts in one src folder
-        content = f"""cmake_minimum_required(VERSION 3.8)
-project({name})
-
-if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  add_compile_options(-Wall -Wextra -Wpedantic)
-endif()
-
-find_package(ament_cmake REQUIRED)
-find_package(rclcpp REQUIRED)
-find_package(rclpy REQUIRED)
-find_package(std_msgs REQUIRED)
-find_package(geometry_msgs REQUIRED)
-find_package(sensor_msgs REQUIRED)
-
-# === PYTHON SCRIPTS INSTALLATION ===
-install(DIRECTORY src/
-  DESTINATION lib/${{PROJECT_NAME}}
-  FILES_MATCHING PATTERN "*.py"
-)
-
-# === LAUNCH FILES INSTALLATION ===
-install(DIRECTORY launch
-  DESTINATION share/${{PROJECT_NAME}}
-)
-
-# === C++ NODES AUTO-INJECTION MARKER ===
-# [AUTO-GEN-CPP-NODES]
-
-ament_package()
-"""
-        with open(os.path.join(path, "CMakeLists.txt"), "w", encoding='utf-8') as f:
-            f.write(content)
 
     @staticmethod
     def _create_docker_template(path, name):

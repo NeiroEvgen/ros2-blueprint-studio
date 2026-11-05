@@ -1,25 +1,16 @@
-import logging
 import os
-import sys
-import traceback
 from functools import partial
 from PySide6 import QtWidgets, QtCore
 
 # === CORE MODULES ===
 from core.docker_manager import RosContainerManager
-from core.execution_context import resolve_context, ExecutionContext
+from core.execution_context import ExecutionContext
 from core.project_manager import ProjectManager
 from core.file_watcher import FileWatcher
-from core.export_manager import ExportManager 
-from core.workspace_manager import WorkspaceManager
 from core.i18n import t
 from core import settings
 from ui.scroll import scrollable
 from ui.graph_set import GraphSet
-from core import layout as project_layout
-from core.ros_process import DeployWorker
-from core.container_config import ContainerConfigStore, safe_group_name, resolved_env
-from core.project_importer import import_ros2_package
 from ui.container_settings import ContainerSettingsPanel
 from core.process_manager import ProcessManager
 from core.param_client import BridgeHolder
@@ -56,12 +47,6 @@ class RosVisualRunner(
     def __init__(self, project_path=None):
         super().__init__()
         self.current_project_path = project_path
-        self.auto_route_enabled = False  # off by default
-        self.route_settings = {
-            "color": "#ffffff",
-            "msg_type": "std_msgs/msg/String",
-            "protocol": "RMW_IMPLEMENTATION_DEFAULT"
-        }
         
         # 1. UI Setup
         self.ui = UiManager(self)

@@ -15,7 +15,6 @@ YELLOW = "yellow"
 GREEN = "green"
 STATES = (YELLOW, GREEN)
 SOURCE_EXT = (".cpp", ".cc", ".cxx")
-HEADER_EXT = (".hpp", ".h", ".hh")
 
 
 def _path(project_dir: str) -> str:

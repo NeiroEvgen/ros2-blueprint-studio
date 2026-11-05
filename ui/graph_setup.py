@@ -3,11 +3,6 @@ from NodeGraphQt import NodeGraph
 
 from nodes import ALL_NODE_CLASSES
 from core.i18n import t
-TYPE_COLORS = {
-    "std_msgs/String": (255, 235, 59),
-    "geometry_msgs/Twist": (255, 152, 0),
-    "DEFAULT": (100, 100, 100)
-}
 
 
 def _node_from_item(graph, item):

@@ -219,8 +219,8 @@ class RosContainerManager:
             run_kwargs['network_mode'] = 'host'
 
         self.container = self.client.containers.run(self.image_name, **run_kwargs)
-        
-        
+
+
         self._install_session_packages(log)
         if status_callback: status_callback("Session Started (Logs Unbuffered).")
 
@@ -354,7 +354,7 @@ class RosContainerManager:
 
         if not got_output:
             ros_callback(t("launch.no_output"))
-        
+
 
     def start_foxglove_bridge(self, status_callback=None):
         """Installs (if missing) and starts foxglove_bridge on ws://localhost:8765."""
@@ -385,7 +385,7 @@ class RosContainerManager:
                 raise RuntimeError(t("foxglove.install_failed", tail=tail))
             log(t("foxglove.installed"))
 
-    
+
         self.container.exec_run(
             "bash -c \"source /opt/ros/humble/setup.bash && "
             "setsid nohup ros2 run foxglove_bridge foxglove_bridge "
@@ -404,9 +404,6 @@ class RosContainerManager:
         """All containers on the system."""
         return self.client.containers.list(all=True)
 
-    def list_networks(self):
-        """All Docker networks."""
-        return self.client.networks.list()
 
     def stop_container(self, container_id):
         try:

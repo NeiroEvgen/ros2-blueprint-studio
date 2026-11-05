@@ -45,7 +45,6 @@ class RemoteRunner:
         self._lock = threading.Lock()
         self._running = {}          # name -> pgid (background processes: nodes)
         self._current_pgid = None   # active foreground command (build)
-        self._current_channel = None
 
     # ---------- command composition (pure functions) ----------
 
@@ -125,11 +124,6 @@ class RemoteRunner:
             f"exec setsid -w bash -c {shlex.quote('echo ' + _PGID_MARK + ' $$; ' + script)} 2>&1")
         chan = self.ssh.get_transport().open_session()
         chan.exec_command(wrapped)
-        if not name:
-            # only the foreground command (build) is cancellable via cancel(); a named
-            # background process must not overwrite or clear its channel and pgid
-            with self._lock:
-                self._current_channel = chan
 
         buf = b""
         pgid = None
@@ -183,7 +177,6 @@ class RemoteRunner:
                 if name:
                     self._running.pop(name, None)
                 else:
-                    self._current_channel = None
                     self._current_pgid = None
             chan.close()
 
