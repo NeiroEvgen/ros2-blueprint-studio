@@ -33,7 +33,8 @@ PUB, SUB, SERVICE, CLIENT, ACTION_SERVER, ACTION_CLIENT = (
     "pub", "sub", "service", "client", "action_server", "action_client")
 OUTPUT_KINDS = (PUB, CLIENT, ACTION_CLIENT)      # same direction as the wires in Studio
 LINK_PAIRS = {PUB: SUB, CLIENT: SERVICE, ACTION_CLIENT: ACTION_SERVER}
-ROLE_NODE, ROLE_PLUGIN, ROLE_LAUNCHER = "node", "plugin", "launcher"
+ROLE_NODE, ROLE_PLUGIN, ROLE_LAUNCHER, ROLE_HELPER = "node", "plugin", "launcher", "helper"
+NODE_BASES = {"Node", "LifecycleNode"}
 
 
 @dataclass
@@ -60,7 +61,7 @@ class ForeignNode:
     executable: str = ""
     ros_name: str = ""
     endpoints: List[Endpoint] = field(default_factory=list)
-    role: str = ROLE_NODE  # ROLE_PLUGIN: loaded into another process, not a process of its own
+    role: str = ROLE_NODE  # plugin: loaded into another process; helper: code that uses a node made elsewhere
 
     def key(self, endpoint: Endpoint) -> Optional[str]:
         """Name used to match endpoints between nodes; None if it is not known."""
@@ -374,17 +375,41 @@ def scan_cpp(text: str):
 
 _CPP_PLUGIN = re.compile(r"\b(?:PLUGINLIB_EXPORT_CLASS|BT_REGISTER_NODES)\s*\(")
 _CPP_MAIN = re.compile(r"\bint\s+main\s*\(")
-_CPP_NODE_CLASS = re.compile(r"\b(?:class|struct)\s+\w+[^;{]*:[^;{]*\w*Node\b")
+_CPP_COMPONENT = re.compile(r"\bRCLCPP_COMPONENTS_REGISTER_NODE\s*\(")
+_CPP_CLASS = re.compile(r"\b(?:class|struct)\s+(?:\w+\s+)*?(\w+)\s*(?:final\s*)?:(?!:)\s*([^{;]+)\{")
+_PY_NODE = re.compile(r"^\s*class\s+\w+\s*\([^)]*\b(?:Node|LifecycleNode)\b|\bcreate_node\s*\(", re.M)
 
 
-def cpp_role(text: str, ros_name: str, endpoints: list) -> str:
-    """What the code itself declares. A launcher has main() but no ports, no node name and no node class."""
+def cpp_classes(text: str) -> Dict[str, List[str]]:
+    """{class: short names of its bases}: 'public nav2::LifecycleNode' gives LifecycleNode."""
+    found: Dict[str, List[str]] = {}
+    for name, bases in _CPP_CLASS.findall(_strip_cpp_comments(text)):
+        shorts = (re.findall(r"(\w+)\s*(?:<.*)?$", base.strip()) for base in bases.split(","))
+        found.setdefault(name, []).extend(short[0] for short in shorts if short)
+    return found
+
+
+def _has_node_class(classes: Dict[str, List[str]]) -> bool:
+    return any(NODE_BASES.intersection(bases) for bases in classes.values())
+
+
+def cpp_role(text: str, ros_name: str, endpoints: list, has_node_class: Optional[bool] = None) -> Optional[str]:
+    """
+    What the code declares; None if the file is not ROS code worth a place on the map.
+    has_node_class comes from the whole project: the class is often declared in a header.
+    """
     code = _strip_cpp_comments(text)
     if _CPP_PLUGIN.search(code):
         return ROLE_PLUGIN
-    if not endpoints and not ros_name and _CPP_MAIN.search(code) and not _CPP_NODE_CLASS.search(code):
-        return ROLE_LAUNCHER
-    return ROLE_NODE
+    if has_node_class is None:
+        has_node_class = _has_node_class(cpp_classes(text))
+    if has_node_class or _CPP_COMPONENT.search(code):
+        return ROLE_NODE
+    if _CPP_MAIN.search(code):
+        return ROLE_NODE if endpoints or ros_name else ROLE_LAUNCHER
+    if ros_name:
+        return ROLE_NODE
+    return ROLE_HELPER if endpoints else None
 
 
 # ---------- build files ----------
@@ -463,9 +488,9 @@ def without_tests(result: ForeignMap) -> ForeignMap:
     return _keeping(result, [n for n in result.nodes if not is_test_node(n)])
 
 
-def without_plugins(result: ForeignMap) -> ForeignMap:
-    """The same map without plugins and their wires."""
-    return _keeping(result, [n for n in result.nodes if n.role != ROLE_PLUGIN])
+def only_processes(result: ForeignMap) -> ForeignMap:
+    """The same map without plugins and helper code, and without their wires."""
+    return _keeping(result, [n for n in result.nodes if n.role == ROLE_NODE])
 
 
 def only_linked(result: ForeignMap) -> ForeignMap:
@@ -500,9 +525,9 @@ def scan_project(root: str) -> ForeignMap:
         for source, name in {**_cmake_executables(package_dir), **_python_executables(package_dir)}.items():
             executables[os.path.normpath(os.path.join(package_dir, source))] = name
 
-    by_stem: Dict[tuple, ForeignNode] = {}
-    headers = []
-    plugin_stems = set()       # the export macro may sit in a .cpp without ports, the ports in its header
+    # first pass: read everything, because a .cpp is judged by the class declared in its header
+    sources = []
+    classes_by_stem: Dict[tuple, Dict[str, List[str]]] = {}
     for folder, dirs, files in _walk(root):
         dirs[:] = [d for d in dirs if d not in TEST_DIRS]
         for name in files:
@@ -531,24 +556,43 @@ def scan_project(root: str) -> ForeignMap:
             package_dir = owner(folder)
             package = package_dirs.get(package_dir, "")
             stem_key = (package, os.path.splitext(name)[0])
-            role = ROLE_NODE if is_python else cpp_role(text, ros_name, endpoints)
-            if role == ROLE_PLUGIN:
-                plugin_stems.add(stem_key)
-            if is_header:
-                if endpoints:
-                    headers.append((stem_key, rel, package, ros_name, endpoints))
-                continue
-            if not is_node:
-                continue
-            if role == ROLE_LAUNCHER:
-                result.launchers.append(rel)
-                continue
-            executable = executables.get(os.path.normpath(full), "")
-            label = ros_name or executable or os.path.splitext(name)[0]
-            node = ForeignNode(rel, label, package, "python" if is_python else "cpp", rel,
-                               executable, ros_name, endpoints, role)
-            result.nodes.append(node)
-            by_stem.setdefault(stem_key, node)
+            if not is_python:
+                stem_classes = classes_by_stem.setdefault(stem_key, {})
+                for class_name, bases in cpp_classes(text).items():
+                    stem_classes.setdefault(class_name, []).extend(bases)
+            sources.append((rel, full, text, package, stem_key, is_python, is_header, is_node, ros_name, endpoints))
+
+    # a class others derive from is a base (nav2::LifecycleNode), not a process
+    derived_from = {base for classes in classes_by_stem.values() for bases in classes.values() for base in bases}
+    process_stems = {stem for stem, classes in classes_by_stem.items()
+                     if _has_node_class({c: b for c, b in classes.items() if c not in derived_from})}
+
+    by_stem: Dict[tuple, ForeignNode] = {}
+    headers = []
+    plugin_stems = set()       # the export macro may sit in a .cpp without ports, the ports in its header
+    for rel, full, text, package, stem_key, is_python, is_header, is_node, ros_name, endpoints in sources:
+        if is_python:
+            role = ROLE_NODE if _PY_NODE.search(text) else ROLE_HELPER
+        else:
+            role = cpp_role(text, ros_name, endpoints, stem_key in process_stems)
+        if role == ROLE_PLUGIN:
+            plugin_stems.add(stem_key)
+        if is_header:
+            if endpoints:
+                headers.append((stem_key, rel, package, ros_name, endpoints))
+            continue
+        if not is_python and role == ROLE_LAUNCHER and is_node:
+            result.launchers.append(rel)
+            continue
+        # a .cpp of a node class counts even without ports of its own: they may hide behind project wrappers
+        if role is None or not (is_node or stem_key in process_stems):
+            continue
+        executable = executables.get(os.path.normpath(full), "")
+        label = ros_name or executable or stem_key[1]
+        node = ForeignNode(rel, label, package, "python" if is_python else "cpp", rel,
+                           executable, ros_name, endpoints, role)
+        result.nodes.append(node)
+        by_stem.setdefault(stem_key, node)
 
     for stem_key, rel, package, ros_name, endpoints in headers:      # a class declared in foo.hpp, foo.cpp
         node = by_stem.get(stem_key)
@@ -558,7 +602,8 @@ def scan_project(root: str) -> ForeignMap:
             if stem_key in plugin_stems:
                 node.role = ROLE_PLUGIN
         else:
-            role = ROLE_PLUGIN if stem_key in plugin_stems else ROLE_NODE
+            role = (ROLE_PLUGIN if stem_key in plugin_stems else
+                    ROLE_NODE if stem_key in process_stems else ROLE_HELPER)
             result.nodes.append(ForeignNode(rel, ros_name or stem_key[1], package, "cpp", rel, "", ros_name,
                                             endpoints, role))
 

@@ -437,7 +437,17 @@ class TestRoles:
         assert self._role('BT_REGISTER_NODES(factory) { factory.registerNodeType<A>("A"); }') == fp.ROLE_PLUGIN
 
     def test_commented_out_macro_is_not_a_plugin(self):
-        assert self._role('// PLUGINLIB_EXPORT_CLASS(a::B, c::D)\nauto p = create_publisher<M>("x", 1);') == fp.ROLE_NODE
+        assert self._role('// PLUGINLIB_EXPORT_CLASS(a::B, c::D)\nauto p = create_publisher<M>("x", 1);') != fp.ROLE_PLUGIN
+
+    def test_ports_without_a_node_class_are_helper_code(self):
+        assert self._role('void C::f() { p_ = node->create_publisher<M>("x", 1); }') == fp.ROLE_HELPER
+
+    def test_behavior_tree_node_base_is_not_a_process(self):
+        code = 'class C : public BtActionNode<A> {};\nvoid C::f() { p_ = node->create_publisher<M>("x", 1); }'
+        assert self._role(code) == fp.ROLE_HELPER
+
+    def test_no_ports_no_class_no_main_is_nothing(self):
+        assert self._role("rclcpp::Node * helper(); void f() {}") is None
 
     def test_launcher(self):
         assert self._role(LAUNCHER_CPP) == fp.ROLE_LAUNCHER
@@ -470,13 +480,41 @@ class TestRoles:
         by_id = {n.id: n for n in fp.scan_project(str(foreign)).nodes}
         assert by_id["src/cpp_pkg/include/layer.hpp"].role == fp.ROLE_PLUGIN
 
+    def test_class_in_header_keeps_a_source_without_ports(self, foreign):
+        # velocity_smoother in Nav2: no create_* in the .cpp, and rclcpp::Node is not spelled there
+        write(foreign, "src/cpp_pkg/include/smoother.hpp", "class Smoother : public nav2::LifecycleNode {};\n")
+        write(foreign, "src/cpp_pkg/src/smoother.cpp", 'Smoother::Smoother() : LifecycleNode("smoother") {}\n')
+        by_id = {n.id: n for n in fp.scan_project(str(foreign)).nodes}
+        node = by_id["src/cpp_pkg/src/smoother.cpp"]
+        assert (node.role, node.name) == (fp.ROLE_NODE, "smoother")
+
+    def test_main_next_to_its_class_header_is_a_node_not_a_launcher(self, foreign):
+        write(foreign, "src/cpp_pkg/src/pub.hpp", "class Pub : public rclcpp::Node {};\n")
+        write(foreign, "src/cpp_pkg/src/pub.cpp", 'int main() { rclcpp::init(0, 0); rclcpp::spin(make_shared<Pub>()); }\n')
+        result = fp.scan_project(str(foreign))
+        assert "src/cpp_pkg/src/pub.cpp" in {n.id for n in result.nodes}
+        assert "src/cpp_pkg/src/pub.cpp" not in result.launchers
+
+    def test_base_class_of_other_nodes_is_helper_code(self, foreign):
+        write(foreign, "src/cpp_pkg/include/my_node.hpp",
+              'class MyNode : public rclcpp::Node { void f() { p_ = create_publisher<M>(name, 1); } };\n')
+        write(foreign, "src/cpp_pkg/include/real.hpp", 'class Real : public MyNode {};\n')
+        by_id = {n.id: n for n in fp.scan_project(str(foreign)).nodes}
+        assert by_id["src/cpp_pkg/include/my_node.hpp"].role == fp.ROLE_HELPER
+
+    def test_python_without_a_node_class_is_helper_code(self, foreign):
+        write(foreign, "src/py_pkg/py_pkg/wrap.py", "def wrap(node):\n    return node.create_publisher(M, 'x', 1)\n")
+        by_id = {n.id: n for n in fp.scan_project(str(foreign)).nodes}
+        assert by_id["src/py_pkg/py_pkg/wrap.py"].role == fp.ROLE_HELPER
+        assert by_id[TALKER].role == fp.ROLE_NODE
+
     def test_plugin_keeps_its_wires_until_hidden(self, foreign):
         write(foreign, "src/cpp_pkg/src/layer.cpp", PLUGIN_CPP)
         write(foreign, "src/cpp_pkg/src/scanner.cpp", 'auto p = n->create_publisher<S>("scan", 1);')
         result = fp.scan_project(str(foreign))
         layer = "src/cpp_pkg/src/layer.cpp"
         assert any(l.in_node == layer for l in result.links)
-        shown = fp.without_plugins(result)
+        shown = fp.only_processes(result)
         assert layer not in [n.id for n in shown.nodes]
         assert not any(layer in (l.in_node, l.out_node) for l in shown.links)
         assert any(n.id == layer for n in result.nodes)
@@ -488,10 +526,10 @@ class TestRoles:
         layer = "src/cpp_pkg/src/layer.cpp"
         assert layer in w._nodes and "src/cpp_pkg/src/main.cpp" not in w._nodes
         assert t("fmap.launchers_skipped", count=1) in w.lbl_summary.text()
-        w.chk_hide_plugins.setChecked(True)
+        w.chk_only_processes.setChecked(True)
         assert layer not in w._nodes and TALKER in w._nodes
-        assert t("fmap.plugins_hidden", count=1) in w.lbl_summary.text()
-        w.chk_hide_plugins.setChecked(False)
+        assert t("fmap.non_processes_hidden", count=1) in w.lbl_summary.text()
+        w.chk_only_processes.setChecked(False)
         assert layer in w._nodes
 
 

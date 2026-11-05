@@ -23,7 +23,7 @@ _PORT_COLORS = {fp.PUB: (80, 200, 120), fp.SUB: (80, 200, 120), fp.SERVICE: (90,
                 fp.CLIENT: (90, 160, 255), fp.ACTION_SERVER: (200, 130, 255), fp.ACTION_CLIENT: (200, 130, 255)}
 _UNRESOLVED_COLOR = (230, 90, 90)
 _NODE_COLORS = {"cpp": (45, 70, 110), "python": (45, 95, 70)}
-_PLUGIN_COLOR = (85, 65, 105)
+_ROLE_COLORS = {fp.ROLE_PLUGIN: (85, 65, 105), fp.ROLE_HELPER: (70, 72, 78)}
 _NODE_TYPE = "ros.foreign.ForeignMapNode"
 # A map window is never garbage collected: destroying a NodeGraph together with its window corrupted
 # the heap (0xC0000374, a crash some time later). A closed window only clears its canvas.
@@ -137,10 +137,10 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.chk_hide_tests.setToolTip(t("fmap.hide_tests_tip"))
         self.chk_hide_tests.toggled.connect(self._on_filter_changed)
         bar.addWidget(self.chk_hide_tests)
-        self.chk_hide_plugins = QtWidgets.QCheckBox(t("fmap.hide_plugins"))
-        self.chk_hide_plugins.setToolTip(t("fmap.hide_plugins_tip"))
-        self.chk_hide_plugins.toggled.connect(self._on_filter_changed)
-        bar.addWidget(self.chk_hide_plugins)
+        self.chk_only_processes = QtWidgets.QCheckBox(t("fmap.only_processes"))
+        self.chk_only_processes.setToolTip(t("fmap.only_processes_tip"))
+        self.chk_only_processes.toggled.connect(self._on_filter_changed)
+        bar.addWidget(self.chk_only_processes)
         self.chk_only_linked = QtWidgets.QCheckBox(t("fmap.only_linked"))
         self.chk_only_linked.setToolTip(t("fmap.only_linked_tip"))
         self.chk_only_linked.toggled.connect(self._on_filter_changed)
@@ -236,7 +236,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         hidden test or plugin has no wires left and counts as not linked."""
         current, hidden = self.map, []
         for box, keep, key in ((self.chk_hide_tests, fp.without_tests, "fmap.tests_hidden"),
-                               (self.chk_hide_plugins, fp.without_plugins, "fmap.plugins_hidden"),
+                               (self.chk_only_processes, fp.only_processes, "fmap.non_processes_hidden"),
                                (self.chk_only_linked, fp.only_linked, "fmap.lonely_hidden")):
             if box.isChecked():
                 filtered = keep(current)
@@ -272,8 +272,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         several_packages = len(result.packages) > 1
         for item in result.nodes:
             title = f"{item.name} [{item.package}]" if several_packages and item.package else item.name
-            color = _PLUGIN_COLOR if item.role == fp.ROLE_PLUGIN else _NODE_COLORS.get(item.language)
-            node = self.graph.create_node(_NODE_TYPE, name=title, color=color,
+            color = _ROLE_COLORS.get(item.role) or _NODE_COLORS.get(item.language)
+            node =self.graph.create_node(_NODE_TYPE, name=title, color=color,
                                           pos=self._positions.get(item.id, [0, 0]), push_undo=False)
             for endpoint in item.endpoints:
                 color = _PORT_COLORS[endpoint.kind] if endpoint.resolved else _UNRESOLVED_COLOR
@@ -297,6 +297,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         lines = [item.file]
         if item.role == fp.ROLE_PLUGIN:
             lines.append(t("fmap.tip_plugin"))
+        elif item.role == fp.ROLE_HELPER:
+            lines.append(t("fmap.tip_helper"))
         if item.executable:
             lines.append(t("fmap.tip_executable", name=item.executable))
         for endpoint in item.endpoints:
