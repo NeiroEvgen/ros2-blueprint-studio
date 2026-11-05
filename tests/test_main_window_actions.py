@@ -100,7 +100,7 @@ class TestYamlKeepsCyrillic:
 
     def test_save_node_to_palette_writes_readable_yaml(self, win, tmp_path, monkeypatch):
         import inspect
-        src = inspect.getsource(type(win))
+        src = inspect.getsource(win.on_save_node_to_palette)
         assert "yaml.dump(meta, f, sort_keys=False, allow_unicode=True)" in src
 
     def test_project_state_yaml_keeps_cyrillic(self):
