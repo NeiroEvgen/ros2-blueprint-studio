@@ -197,6 +197,12 @@ class FileBrowser(QtWidgets.QWidget):
         pd = self._project_dir()
         self._marks = build_marks.load(pd) if pd else {}
 
+    def refresh_project_files(self):
+        """Files or marks of the project changed from outside this tab."""
+        self._reload_marks()
+        if self._marks_active():
+            self.reload_tree()
+
     def _rel(self, path):
         return build_marks.norm(os.path.relpath(path, self._local_root))
 

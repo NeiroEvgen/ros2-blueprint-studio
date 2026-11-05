@@ -30,6 +30,7 @@ from ui.window.subgraphs import SubgraphsMixin
 from ui.window.palette_actions import PaletteActionsMixin, PaletteDropFilter
 from ui.window.project_files import ProjectFilesMixin
 from ui.window.containers import ContainersMixin
+from ui.window.file_drop import FileDropMixin
 # === NODES ===
 from nodes.base import MSG_COLORS
 
@@ -42,6 +43,7 @@ class RosVisualRunner(
         PaletteActionsMixin,
         ProjectFilesMixin,
         ContainersMixin,
+        FileDropMixin,
         QtWidgets.QMainWindow,
 ):
     def __init__(self, project_path=None):
@@ -115,6 +117,8 @@ class RosVisualRunner(
             self.ui.tabs, self.resolve_node_type, self.on_graph_delete,
             single=bool(settings.get("single_canvas")),
         )
+        for drop_filter in {self.f_py, self.f_cpp}:      # one object on a single canvas
+            drop_filter.files_dropped.connect(self.on_files_dropped)
 
         # 2.1 Properties Window
         self.graphs = GraphSet(self.graph_py, self.graph_cpp)

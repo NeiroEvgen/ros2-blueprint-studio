@@ -16,13 +16,35 @@ def _node_from_item(graph, item):
 
 
 class GraphDropFilter(QtCore.QObject):
-    """Drop from the palette onto the graph + Alt+drag of a node from the graph to the palette."""
+    """
+    Drop from the palette onto the graph, files dropped from the desktop or a folder,
+    Alt+drag of a node from the graph to the palette.
+    """
+    files_dropped = QtCore.Signal(object, list, float, float)   # graph, paths, scene x, scene y
+
     def __init__(self, graph, node_map_callback):
         super().__init__()
         self.graph = graph
         self.get_node_type = node_map_callback
 
+    @staticmethod
+    def _local_paths(event):
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return []
+        return [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+
     def eventFilter(self, watched, event):
+        # 0) files from outside: the view itself would refuse them
+        if event.type() in (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop):
+            paths = self._local_paths(event)
+            if paths:
+                event.acceptProposedAction()
+                if event.type() == QtCore.QEvent.Drop:
+                    scene_pos = self.graph.viewer().mapToScene(event.position().toPoint())
+                    self.files_dropped.emit(self.graph, paths, scene_pos.x(), scene_pos.y())
+                return True
+
         # 1) drop from the palette -> create a node
         if event.type() == QtCore.QEvent.Drop:
             code = event.mimeData().text()
