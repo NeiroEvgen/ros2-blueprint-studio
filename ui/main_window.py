@@ -31,6 +31,7 @@ from ui.window.palette_actions import PaletteActionsMixin, PaletteDropFilter
 from ui.window.project_files import ProjectFilesMixin
 from ui.window.containers import ContainersMixin
 from ui.window.file_drop import FileDropMixin
+from ui.window.foreign_maps import ForeignMapsMixin
 # === NODES ===
 from nodes.base import MSG_COLORS
 
@@ -44,6 +45,7 @@ class RosVisualRunner(
         ProjectFilesMixin,
         ContainersMixin,
         FileDropMixin,
+        ForeignMapsMixin,
         QtWidgets.QMainWindow,
 ):
     def __init__(self, project_path=None):

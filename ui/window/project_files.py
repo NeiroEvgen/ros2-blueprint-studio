@@ -1,12 +1,8 @@
-"""Files <-> nodes: green marks, foreign package import, rescan, external edits."""
+"""Files <-> nodes: green marks, rescan, external edits."""
 import os
-
-from PySide6 import QtWidgets
 
 from core import layout as project_layout
 from core.i18n import t
-from core.project_importer import import_ros2_package
-
 
 class ProjectFilesMixin:
     # Node types used for imported files.
@@ -98,57 +94,6 @@ class ProjectFilesMixin:
             self._refresh_container_counts()
             self.system_log(t("log.green_nodes", count=created))
         return created
-
-    def on_import_foreign_project(self):
-        path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, t("dlg.import_pkg_title"))
-        if not path:
-            return
-        try:
-            result = import_ros2_package(path)
-        except Exception as e:
-            self.system_log(t("log.import_failed", error=e))
-            return
-
-        graph = self.graphs.current(self.ui.tabs.currentIndex())
-
-        # dependencies go to the log
-        if result['deps']:
-            self.system_log(t("log.pkg_depends", name=result['package_name'],
-                              deps=", ".join(result['deps'])))
-        for w in result['warnings']:
-            self.system_log(t("log.warn", text=w))
-
-        # lay the nodes out on a grid
-        cols = 4
-        spacing_x, spacing_y = 320, 220
-        created = 0
-        for i, entry in enumerate(result['files']):
-            node_type = self.IMPORT_NODE_TYPES.get(entry['language'])
-            if not node_type:
-                continue
-            try:
-                pos = [(i % cols) * spacing_x, (i // cols) * spacing_y]
-                title = entry['filename']
-                if entry['classes']:
-                    title = f"{entry['classes'][0]} ({entry['filename']})"
-                node = graph.create_node(node_type, name=title, pos=pos)
-
-                for prop, val in (('is_imported', True),
-                                  ('source_file', entry['relpath']),
-                                  ('code_content', entry['code'])):
-                    if not node.has_property(prop):
-                        try:
-                            node.create_property(prop, val)
-                        except Exception:
-                            pass
-                    node.set_property(prop, val)
-                created += 1
-            except Exception as e:
-                self.system_log(t("log.node_failed", file=entry['filename'], error=e))
-
-        self._refresh_container_counts()
-        self.system_log(t("log.pkg_imported", name=result['package_name'], count=created))
 
     def on_manual_rescan(self, graph, *args, **kwargs):
         selected = graph.selected_nodes()

@@ -56,6 +56,9 @@ class ProjectActionsMixin:
         Close: ask about unsaved changes, stop the run and background tasks and wait for
         their threads; destroying a live QThread aborts the process.
         """
+        if not self.close_map_windows():
+            event.ignore()
+            return
         fb = getattr(self, "file_browser", None)
         if fb is not None and not fb._confirm_discard():
             event.ignore()

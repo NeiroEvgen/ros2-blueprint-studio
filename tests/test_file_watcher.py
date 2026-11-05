@@ -27,6 +27,17 @@ def _spin(cond, ms=3000):
     return cond()
 
 
+def _try_replace(source, target):
+    """_spin calls its condition once more on the way out, so a finished replace stays True."""
+    if not os.path.exists(source):
+        return True
+    try:
+        os.replace(source, target)
+        return True
+    except PermissionError:
+        return False
+
+
 @pytest.fixture
 def watched(app, tmp_path):
     from core.file_watcher import FileWatcher
@@ -68,7 +79,9 @@ def test_empty_file_after_resave_stays_watched(watched):
     w, path, got = watched
     with open(path + ".tmp", "w", encoding="utf-8"):
         pass
-    os.replace(path + ".tmp", path)              # replaced with an empty file: the OS dropped the watch
+    # replaced with an empty file: the OS dropped the watch. The watcher itself can hold the file for a
+    # moment on Windows, so retry the way an editor would.
+    assert _spin(lambda: _try_replace(path + ".tmp", path))
     _spin(lambda: path not in w.watcher.files(), 500)
     w.on_file_changed(path)
     assert path in w.watcher.files()
