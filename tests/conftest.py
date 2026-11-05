@@ -146,6 +146,25 @@ def _isolated_settings(tmp_path, monkeypatch):
     settings.set("single_canvas", False)
 
 
+@pytest.fixture(autouse=True)
+def _stop_docker_panel_timers():
+    """
+    Windows left by earlier tests stay alive, and each DockerPanel polls Docker on the UI thread
+    every 8 s. Hundreds of them stalled the event loop for seconds, so tests that wait for a
+    background thread timed out at random in a full run.
+    """
+    yield
+    panel_module = sys.modules.get("ui.docker_panel")
+    if panel_module is None:
+        return
+    from PySide6 import QtWidgets
+    if QtWidgets.QApplication.instance() is None:
+        return
+    for widget in QtWidgets.QApplication.allWidgets():
+        if isinstance(widget, panel_module.DockerPanel):
+            widget.timer.stop()
+
+
 # ---------- ROS 2 Humble in Docker (parameter bridge tests) ----------
 
 IMAGE = "ros:humble-ros-core"
