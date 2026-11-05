@@ -146,22 +146,7 @@ class ProjectManager:
             self._sync_live_nodes([(self.graph_py, merged)] if self.single
                                   else [(self.graph_py, py_data), (self.graph_cpp, cpp_data)])
 
-            from core.generators.dependency_resolver import DependencyResolver, DepSet
-            from core.dockerfile_manager import DockerfileManager
-
-            resolver = DependencyResolver()
-            dep_set = DepSet()
-            for lang in languages:
-                dep_set.update(resolver.collect_from_nodes(flat_by_lang[lang], lang))
-
-            dockerfile_mgr = DockerfileManager(project_path)
-            dockerfile_mgr.ensure_exists()
-            dockerfile_changed = dockerfile_mgr.write_auto_block(dep_set)
-            if dockerfile_changed:
-                logging.info(f"Dockerfile updated. apt: {sorted(dep_set.apt)}")
-            if dep_set.unknown:
-                logging.warning(f"Unresolved includes (not in registry): {sorted(dep_set.unknown)}")
-
+            self._update_dockerfile(project_path, languages, flat_by_lang)
 
             if self.single:
                 state_store.write_state_v4(project_path, merged, graph_ir.single_meta(merged))
@@ -170,67 +155,11 @@ class ProjectManager:
                 with open(os.path.join(blueprint_dir, "state.yaml"), 'w', encoding='utf-8') as f:
                     yaml.dump(state, f, sort_keys=False, allow_unicode=True)
             
-            # 3.1 GHOST FILE CLEANUP (over the FULL list, before filtering by executable,
-            # otherwise .cpp helpers without main() would be considered stale and removed).
-            # Only the code folder of each language, only files with its extension, and only files
-            # Studio generated itself (generated.json): other people's code in src/cpp is never touched.
-            # A ghost is not deleted but moved to .blueprint/trash/<time>/.
-            from core import build_marks
-            marks = build_marks.load(project_path)
-            now_generated = set()
-            trash_dir = None
-            for lang in languages:
-                valid_files = {cf['filename'] for cf in created_files if cf['language'] == lang}
-                ext = ".cpp" if lang == graph_ir.CPP else ".py"
-                try:
-                    for f in os.listdir(code_dirs[lang]):
-                        rel = build_marks.norm(os.path.relpath(os.path.join(code_dirs[lang], f), src_dir))
-                        if f in valid_files:
-                            now_generated.add(rel)
-                            continue
-                        if build_marks.effective(marks, rel):
-                            if rel in prev_generated:
-                                now_generated.add(rel)   # if the mark is removed, it becomes a ghost again
-                            continue       # marked in the Files tab: not a ghost
-                        if f.endswith(ext) and rel in prev_generated:
-                            trash_dir = trash_dir or generated_files.new_trash_dir(project_path)
-                            generated_files.move_to_trash(src_dir, rel, trash_dir)
-                            logging.info(f"Stale file {f} moved to {trash_dir}")
-                except Exception as e:
-                    logging.warning(f"Cleanup skipped: {e}")
-            generated_files.save(project_path, now_generated)
-
-            # 3.5 CMAKE & PACKAGE.XML before launch generation, so that created_files is
-            # filtered by real executables before anything reaches the launch file
-            cmake_path = layout.cmake
-            cpp_apt_deps = set()
-            if graph_ir.CPP not in languages:
-                if os.path.exists(cmake_path):
-                    os.remove(cmake_path)
-            else:
-                cpp_apt_deps, executable_names = self._generate_cpp_build_files(src_dir, created_files)
-                self._lint_cmake(cmake_path)
-                # Helpers without main() (pulled into other nodes via #include) must not
-                # appear in launch as separate processes.
-                # Python nodes are not filtered.
-                before = {cf['filename'] for cf in created_files if cf['language'] == graph_ir.CPP}
-                created_files = [cf for cf in created_files
-                                 if cf['language'] != graph_ir.CPP
-                                 or os.path.splitext(cf['filename'])[0] in executable_names]
-                kept = {cf['filename'] for cf in created_files if cf['language'] == graph_ir.CPP}
-                if before - kept:
-                    logging.info(f"Excluded from launch (no main(), library helpers): {sorted(before - kept)}")
-
-            # 4. LAUNCH FILES (created_files is already filtered for C++)
-            groups = write_launch_files(launch_dir, created_files, pkg_name)
-
-            try:
-                from core.compose_generator import ComposeGenerator
-                from core.container_config import ContainerConfigStore
-                store = ContainerConfigStore(project_path)
-                ComposeGenerator(project_path, pkg_name, store).generate(groups)
-            except Exception as ce:
-                logging.warning(f"Compose skipped: {ce}")
+            # Over the FULL list, before filtering by executable, otherwise .cpp helpers
+            # without main() would be considered stale and removed.
+            self._clean_ghost_files(project_path, src_dir, languages, code_dirs, created_files, prev_generated)
+            cpp_apt_deps = self._write_build_and_launch(project_path, pkg_name, src_dir, languages, layout,
+                                                        launch_dir, created_files)
 
             self.sync_file_nodes(src_dir)              # CMakeLists/launch regenerated -> nodes show the fresh file
             return True, cpp_apt_deps
@@ -239,6 +168,93 @@ class ProjectManager:
             logging.error(f"Save Error: {e}")
             traceback.print_exc()
             return False
+
+    @staticmethod
+    def _update_dockerfile(project_path, languages, flat_by_lang):
+        """Dependencies of the nodes -> AUTO block of the Dockerfile."""
+        from core.generators.dependency_resolver import DependencyResolver, DepSet
+        from core.dockerfile_manager import DockerfileManager
+
+        resolver = DependencyResolver()
+        dep_set = DepSet()
+        for lang in languages:
+            dep_set.update(resolver.collect_from_nodes(flat_by_lang[lang], lang))
+
+        dockerfile_mgr = DockerfileManager(project_path)
+        dockerfile_mgr.ensure_exists()
+        dockerfile_changed = dockerfile_mgr.write_auto_block(dep_set)
+        if dockerfile_changed:
+            logging.info(f"Dockerfile updated. apt: {sorted(dep_set.apt)}")
+        if dep_set.unknown:
+            logging.warning(f"Unresolved includes (not in registry): {sorted(dep_set.unknown)}")
+
+    @staticmethod
+    def _clean_ghost_files(project_path, src_dir, languages, code_dirs, created_files, prev_generated):
+        """
+        Only the code folder of each language, only files with its extension, and only files
+        Studio generated itself (generated.json): other people's code in src/cpp is never touched.
+        A ghost is not deleted but moved to .blueprint/trash/<time>/.
+        """
+        from core import build_marks, generated_files
+        marks = build_marks.load(project_path)
+        now_generated = set()
+        trash_dir = None
+        for lang in languages:
+            valid_files = {cf['filename'] for cf in created_files if cf['language'] == lang}
+            ext = ".cpp" if lang == graph_ir.CPP else ".py"
+            try:
+                for f in os.listdir(code_dirs[lang]):
+                    rel = build_marks.norm(os.path.relpath(os.path.join(code_dirs[lang], f), src_dir))
+                    if f in valid_files:
+                        now_generated.add(rel)
+                        continue
+                    if build_marks.effective(marks, rel):
+                        if rel in prev_generated:
+                            now_generated.add(rel)   # if the mark is removed, it becomes a ghost again
+                        continue       # marked in the Files tab: not a ghost
+                    if f.endswith(ext) and rel in prev_generated:
+                        trash_dir = trash_dir or generated_files.new_trash_dir(project_path)
+                        generated_files.move_to_trash(src_dir, rel, trash_dir)
+                        logging.info(f"Stale file {f} moved to {trash_dir}")
+            except Exception as e:
+                logging.warning(f"Cleanup skipped: {e}")
+        generated_files.save(project_path, now_generated)
+
+    def _write_build_and_launch(self, project_path, pkg_name, src_dir, languages, layout, launch_dir, created_files):
+        """
+        CMake and package.xml, then launch and compose. CMake goes first so that created_files is
+        filtered by real executables before anything reaches the launch file. Returns the apt deps of C++.
+        """
+        cmake_path = layout.cmake
+        cpp_apt_deps = set()
+        if graph_ir.CPP not in languages:
+            if os.path.exists(cmake_path):
+                os.remove(cmake_path)
+        else:
+            cpp_apt_deps, executable_names = self._generate_cpp_build_files(src_dir, created_files)
+            self._lint_cmake(cmake_path)
+            # Helpers without main() (pulled into other nodes via #include) must not
+            # appear in launch as separate processes.
+            # Python nodes are not filtered.
+            before = {cf['filename'] for cf in created_files if cf['language'] == graph_ir.CPP}
+            created_files = [cf for cf in created_files
+                             if cf['language'] != graph_ir.CPP
+                             or os.path.splitext(cf['filename'])[0] in executable_names]
+            kept = {cf['filename'] for cf in created_files if cf['language'] == graph_ir.CPP}
+            if before - kept:
+                logging.info(f"Excluded from launch (no main(), library helpers): {sorted(before - kept)}")
+
+        # created_files is already filtered for C++
+        groups = write_launch_files(launch_dir, created_files, pkg_name)
+
+        try:
+            from core.compose_generator import ComposeGenerator
+            from core.container_config import ContainerConfigStore
+            store = ContainerConfigStore(project_path)
+            ComposeGenerator(project_path, pkg_name, store).generate(groups)
+        except Exception as ce:
+            logging.warning(f"Compose skipped: {ce}")
+        return cpp_apt_deps
 
     def _flat_by_language(self, languages, sessions):
         """
