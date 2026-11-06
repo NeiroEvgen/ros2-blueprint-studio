@@ -37,6 +37,8 @@ PUB, SUB, SERVICE, CLIENT, ACTION_SERVER, ACTION_CLIENT = (
 OUTPUT_KINDS = (PUB, CLIENT, ACTION_CLIENT)      # same direction as the wires in Studio
 LINK_PAIRS = {PUB: SUB, CLIENT: SERVICE, ACTION_CLIENT: ACTION_SERVER}
 ROLE_NODE, ROLE_PLUGIN, ROLE_LAUNCHER, ROLE_HELPER = "node", "plugin", "launcher", "helper"
+ROLE_LIVE = "live"        # seen running, no source found in this folder
+LIVE_ID_PREFIX = "live:"
 NODE_BASES = {"Node", "LifecycleNode"}
 
 
@@ -48,6 +50,7 @@ class Endpoint:
     msg_type: str = ""
     line: int = 0
     original: str = ""     # the name in the code, if a launch file remapped it
+    live: bool = False     # seen only on the running system, not in the code
 
     @property
     def port(self) -> str:
@@ -88,6 +91,7 @@ class Link:
     in_node: str
     in_port: str
     kind: str
+    live: bool = False     # at least one end was seen only on the running system
 
 
 @dataclass
@@ -106,6 +110,13 @@ class ForeignMap:
     launch_file: str = ""
     launch_missing: List[str] = field(default_factory=list)      # started by it, but not found in this project
     launch_unknown: int = 0                                      # entries with names computed at launch time
+    # filled by live_graph.merge_live only
+    live_file: str = ""
+    live_seen: int = 0
+    live_new_links: int = 0
+    live_not_seen: List[str] = field(default_factory=list)       # on the map, but not seen running
+    live_external: List[str] = field(default_factory=list)       # seen running, no source in this folder
+    live_not_built: List[str] = field(default_factory=list)      # packages of this folder the build did not produce
 
 
 # ---------- reading ----------
@@ -531,7 +542,7 @@ def without_tests(result: ForeignMap) -> ForeignMap:
 
 def only_processes(result: ForeignMap) -> ForeignMap:
     """The same map without plugins and helper code, and without their wires."""
-    return _keeping(result, [n for n in result.nodes if n.role == ROLE_NODE])
+    return _keeping(result, [n for n in result.nodes if n.role in (ROLE_NODE, ROLE_LIVE)])
 
 
 def only_linked(result: ForeignMap) -> ForeignMap:
@@ -712,7 +723,8 @@ def find_links(nodes: List[ForeignNode]) -> List[Link]:
         for endpoint in node.endpoints:
             if endpoint.kind in OUTPUT_KINDS and node.key(endpoint):
                 for other, target in inputs.get((LINK_PAIRS[endpoint.kind], node.key(endpoint)), []):
-                    links.append(Link(node.id, endpoint.port, other.id, target.port, endpoint.kind))
+                    links.append(Link(node.id, endpoint.port, other.id, target.port, endpoint.kind,
+                                      endpoint.live or target.live))
     return links
 
 

@@ -8,12 +8,14 @@ question).
 """
 import hashlib
 import os
+import threading
 
 from NodeGraphQt import BaseNode, NodeGraph
 from PySide6 import QtCore, QtWidgets
 
 from core import foreign_project as fp
 from core import graph_layout
+from core import live_graph
 from core.i18n import t
 from ui.code_editor import CodeEditor, CodeHighlighter, mode_for_path
 from ui.qt_worker import TaskHost
@@ -22,8 +24,9 @@ READ_ONLY, COPY, ORIGINAL = "read_only", "copy", "original"
 _PORT_COLORS = {fp.PUB: (80, 200, 120), fp.SUB: (80, 200, 120), fp.SERVICE: (90, 160, 255),
                 fp.CLIENT: (90, 160, 255), fp.ACTION_SERVER: (200, 130, 255), fp.ACTION_CLIENT: (200, 130, 255)}
 _UNRESOLVED_COLOR = (230, 90, 90)
+_LIVE_COLOR = (240, 180, 60)
 _NODE_COLORS = {"cpp": (45, 70, 110), "python": (45, 95, 70)}
-_ROLE_COLORS = {fp.ROLE_PLUGIN: (85, 65, 105), fp.ROLE_HELPER: (70, 72, 78)}
+_ROLE_COLORS = {fp.ROLE_PLUGIN: (85, 65, 105), fp.ROLE_HELPER: (70, 72, 78), fp.ROLE_LIVE: (110, 85, 40)}
 _NODE_TYPE = "ros.foreign.ForeignMapNode"
 # A map window is never garbage collected: destroying a NodeGraph together with its window corrupted
 # the heap (0xC0000374, a crash some time later). A closed window only clears its canvas.
@@ -115,6 +118,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self._loading = False
         self._loaded_text = ""            # the text as shown after loading; a difference from it is an edit
         self._dirty = False
+        self._live = {}                   # launch file -> what was seen when it really ran
+        self._live_run = None             # the run in progress
         self._build()
         self._update_mode()
         self.rescan()
@@ -140,6 +145,15 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.cmb_launch.addItem(t("fmap.launch_all"), "")
         self.cmb_launch.currentIndexChanged.connect(self._on_filter_changed)
         bar.addWidget(self.cmb_launch)
+        self.btn_live = QtWidgets.QPushButton(t("fmap.live"))
+        self.btn_live.setToolTip(t("fmap.live_tip"))
+        self.btn_live.setEnabled(False)
+        self.btn_live.clicked.connect(self.toggle_live)
+        bar.addWidget(self.btn_live)
+        self.btn_live_clean = QtWidgets.QPushButton(t("fmap.live_clean"))
+        self.btn_live_clean.setToolTip(t("fmap.live_clean_tip"))
+        self.btn_live_clean.clicked.connect(self.remove_live_builds)
+        bar.addWidget(self.btn_live_clean)
         self.chk_hide_tests = QtWidgets.QCheckBox(t("fmap.hide_tests"))
         self.chk_hide_tests.setToolTip(t("fmap.hide_tests_tip"))
         self.chk_hide_tests.toggled.connect(self._on_filter_changed)
@@ -250,12 +264,15 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             self.cmb_launch.setItemData(self.cmb_launch.count() - 1, rel, QtCore.Qt.ToolTipRole)
         self.cmb_launch.setCurrentIndex(max(0, self.cmb_launch.findData(chosen)))
         self.cmb_launch.blockSignals(blocked)
+        self._update_live_button()
 
     def _filtered(self):
         """(the map to show, [(summary key, nodes hidden)]). only_linked goes last: a node wired only to a
         hidden test or plugin has no wires left and counts as not linked."""
         launch = self.cmb_launch.currentData()
         current, hidden = fp.apply_launch(self.map, launch) if launch else self.map, []
+        if launch in self._live:
+            current = live_graph.merge_live(current, self._live[launch])
         for box, keep, key in ((self.chk_hide_tests, fp.without_tests, "fmap.tests_hidden"),
                                (self.chk_only_processes, fp.only_processes, "fmap.non_processes_hidden"),
                                (self.chk_only_linked, fp.only_linked, "fmap.lonely_hidden")):
@@ -270,6 +287,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
 
     def _on_filter_changed(self, _checked):
         """A file open in the editor stays open, even if its node is now hidden."""
+        self._update_live_button()
         if self.map is None:
             return
         shown = self._shown()
@@ -298,6 +316,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
                                           pos=self._positions.get(item.id, [0, 0]), push_undo=False)
             for endpoint in item.endpoints:
                 color = _PORT_COLORS[endpoint.kind] if endpoint.resolved else _UNRESOLVED_COLOR
+                if endpoint.live:
+                    color = _LIVE_COLOR
                 if endpoint.kind in fp.OUTPUT_KINDS:
                     if endpoint.port not in node.outputs():
                         node.add_output(endpoint.port, multi_output=True, color=color)
@@ -310,9 +330,19 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             target = self._nodes[link.in_node].get_input(link.in_port)
             if source is not None and target is not None:
                 source.connect_to(target, push_undo=False)
+                if link.live:
+                    self._mark_live_wire(source, target)
         # the wires show what the code says; they are not an editing tool in this window
         self._set_ports_locked(True)
         self.graph.clear_undo_stack()
+
+    @staticmethod
+    def _mark_live_wire(source, target):
+        """The wire and not its ports: NodeGraphQt paints every connected port the same, whatever its color."""
+        for pipe in target.view.connected_pipes:
+            if pipe.output_port is source.view:
+                pipe.color = _LIVE_COLOR
+                pipe.reset()
 
     def _tooltip(self, item):
         lines = [item.file]
@@ -320,6 +350,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             lines.append(t("fmap.tip_plugin"))
         elif item.role == fp.ROLE_HELPER:
             lines.append(t("fmap.tip_helper"))
+        elif item.role == fp.ROLE_LIVE:
+            lines = [t("fmap.tip_live_node")]
         if item.executable:
             lines.append(t("fmap.tip_executable", name=item.executable))
         for endpoint in item.endpoints:
@@ -327,6 +359,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             state = "" if endpoint.resolved else " " + t("fmap.tip_unresolved")
             if endpoint.original:
                 state += " " + t("fmap.tip_remapped", name=endpoint.original)
+            if endpoint.live:
+                state += " " + t("fmap.tip_live_port")
             lines.append(f"{endpoint.kind} {endpoint.name} {endpoint.msg_type} {where}{state}")
         return "\n".join(lines)
 
@@ -350,6 +384,18 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
                 parts.append(t("fmap.launch_unknown", count=result.launch_unknown))
         elif result.remapping_files:
             parts.append(t("fmap.remaps_ignored", count=len(result.remapping_files)))
+        if result.live_file:
+            parts.append(t("fmap.live_applied", seen=result.live_seen, links=result.live_new_links)
+                         if result.live_seen else t("fmap.live_nothing_seen"))
+            if result.live_external:
+                parts.append(t("fmap.live_external", count=len(result.live_external),
+                               names=", ".join(result.live_external[:5])))
+            if result.live_seen and result.live_not_seen:
+                parts.append(t("fmap.live_not_seen", count=len(result.live_not_seen),
+                               names=", ".join(result.live_not_seen[:5])))
+            if result.live_not_built:
+                parts.append(t("fmap.live_not_built", count=len(result.live_not_built),
+                               names=", ".join(result.live_not_built[:5])))
         if result.unreadable:
             parts.append(t("fmap.unreadable", count=len(result.unreadable),
                            files=", ".join(result.unreadable[:5])))
@@ -368,10 +414,99 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.graph.clear_selection()
         self.graph.fit_to_selection()   # with nothing selected this frames the whole map
 
+    # ---------- the live graph ----------
+
+    def _update_live_button(self):
+        running = self._live_run is not None
+        self.btn_live.setText(t("fmap.live_stop") if running else t("fmap.live"))
+        self.btn_live.setEnabled(running or bool(self.cmb_launch.currentData()))
+        self.btn_live_clean.setEnabled(not running)
+
+    def toggle_live(self):
+        if self._live_run is not None:
+            self._stop_live()
+            return
+        launch = self.cmb_launch.currentData()
+        if not launch or not self._confirm_live(launch):
+            return
+        run = self._live_run = live_graph.LiveRun(self.root, launch)
+        self._update_live_button()
+        self.lbl_summary.setText(t("fmap.live_running", file=launch.rsplit("/", 1)[-1]))
+
+        def work(emit):
+            try:
+                return run.run(emit)
+            except live_graph.LiveError as e:
+                return e
+
+        self._tasks.start(work, on_done=self._on_live_done, on_fail=self._on_live_crashed,
+                          on_line=self.log.emit, parent=self)
+
+    def _confirm_live(self, launch):
+        dialog = SlideConfirmDialog(t("fmap.live_title"), t("fmap.live_text", file=launch, path=self.root),
+                                    t("fmap.live_slide"), self)
+        return dialog.exec() == QtWidgets.QDialog.Accepted
+
+    def _stop_live(self):
+        """`docker rm` can take seconds, and a hung engine much longer: not on the UI thread."""
+        run = self._live_run
+        if run is not None:
+            self.btn_live.setEnabled(False)
+            threading.Thread(target=run.stop, name="live-stop", daemon=True).start()
+
+    def _on_live_done(self, result):
+        self._live_run = None
+        self._update_live_button()
+        if isinstance(result, live_graph.LiveError):
+            self._show_live_error(t(f"fmap.live_error_{result.code}", detail=result.detail))
+            return
+        for line in result.launch_log:
+            self.log.emit(line)
+        self._live[result.launch_file] = result
+        self._on_filter_changed(None)
+
+    def _on_live_crashed(self, error):
+        self._live_run = None
+        self._update_live_button()
+        self._show_live_error(error)
+
+    def remove_live_builds(self):
+        answer = QtWidgets.QMessageBox.question(
+            self, t("fmap.live_clean_title"), t("fmap.live_clean_text"),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        self.btn_live_clean.setEnabled(False)
+
+        def work(emit):
+            try:
+                return live_graph.remove_builds()
+            except live_graph.LiveError as e:
+                return e
+
+        self._tasks.start(work, on_done=self._on_builds_removed, on_fail=self._on_clean_crashed, parent=self)
+
+    def _on_builds_removed(self, result):
+        self._update_live_button()
+        if isinstance(result, live_graph.LiveError):
+            self._show_live_error(t(f"fmap.live_error_{result.code}", detail=result.detail))
+        else:
+            self._show_live_error(t("fmap.live_cleaned", count=result))
+
+    def _on_clean_crashed(self, error):
+        self._update_live_button()
+        self._show_live_error(error)
+
+    def _show_live_error(self, text):
+        self.lbl_summary.setText(text)
+        self.log.emit(text)
+
     # ---------- code ----------
 
     def open_node(self, node):
         file_id = next((i for i, n in self._nodes.items() if n is node or n.id == node.id), None)
+        if file_id is not None and file_id.startswith(fp.LIVE_ID_PREFIX):
+            return                    # seen running, but this folder has no source for it
         if file_id is not None and self._confirm_discard():
             self._open_file(file_id)
 
@@ -530,6 +665,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
+        self._stop_live()
         self._tasks.wait_all(15000)
         QtWidgets.QApplication.processEvents()      # results of finished tasks arrive before the canvas goes
         self._set_ports_locked(False)
