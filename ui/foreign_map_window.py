@@ -133,6 +133,13 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.lbl_mode = QtWidgets.QLabel()
         self.lbl_mode.setWordWrap(True)
         bar.addWidget(self.lbl_mode, 1)
+        self.cmb_launch = QtWidgets.QComboBox()
+        self.cmb_launch.setToolTip(t("fmap.launch_tip"))
+        self.cmb_launch.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_launch.setMinimumContentsLength(24)
+        self.cmb_launch.addItem(t("fmap.launch_all"), "")
+        self.cmb_launch.currentIndexChanged.connect(self._on_filter_changed)
+        bar.addWidget(self.cmb_launch)
         self.chk_hide_tests = QtWidgets.QCheckBox(t("fmap.hide_tests"))
         self.chk_hide_tests.setToolTip(t("fmap.hide_tests_tip"))
         self.chk_hide_tests.toggled.connect(self._on_filter_changed)
@@ -217,6 +224,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
     def _on_scanned(self, result):
         self.btn_rescan.setEnabled(True)
         self.map = result
+        self._fill_launches(result)
         self._keep_positions()
         first_time = not self._positions
         shown = self._shown()
@@ -231,10 +239,23 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             else:
                 self._close_file()
 
+    def _fill_launches(self, result):
+        """Keeps the choice across rescans, if that file still describes nodes."""
+        chosen = self.cmb_launch.currentData()
+        blocked = self.cmb_launch.blockSignals(True)
+        self.cmb_launch.clear()
+        self.cmb_launch.addItem(t("fmap.launch_all"), "")
+        for rel in sorted(result.launches, key=lambda f: f.rsplit("/", 1)[-1].lower()):
+            self.cmb_launch.addItem(rel.rsplit("/", 1)[-1], rel)
+            self.cmb_launch.setItemData(self.cmb_launch.count() - 1, rel, QtCore.Qt.ToolTipRole)
+        self.cmb_launch.setCurrentIndex(max(0, self.cmb_launch.findData(chosen)))
+        self.cmb_launch.blockSignals(blocked)
+
     def _filtered(self):
         """(the map to show, [(summary key, nodes hidden)]). only_linked goes last: a node wired only to a
         hidden test or plugin has no wires left and counts as not linked."""
-        current, hidden = self.map, []
+        launch = self.cmb_launch.currentData()
+        current, hidden = fp.apply_launch(self.map, launch) if launch else self.map, []
         for box, keep, key in ((self.chk_hide_tests, fp.without_tests, "fmap.tests_hidden"),
                                (self.chk_only_processes, fp.only_processes, "fmap.non_processes_hidden"),
                                (self.chk_only_linked, fp.only_linked, "fmap.lonely_hidden")):
@@ -304,6 +325,8 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         for endpoint in item.endpoints:
             where = f":{endpoint.line}" if endpoint.line else ""
             state = "" if endpoint.resolved else " " + t("fmap.tip_unresolved")
+            if endpoint.original:
+                state += " " + t("fmap.tip_remapped", name=endpoint.original)
             lines.append(f"{endpoint.kind} {endpoint.name} {endpoint.msg_type} {where}{state}")
         return "\n".join(lines)
 
@@ -318,7 +341,14 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
                 parts.append(t(key, count=count))
         if result.launchers:
             parts.append(t("fmap.launchers_skipped", count=len(result.launchers)))
-        if result.remapping_files:
+        if result.launch_file:
+            parts.append(t("fmap.launch_applied", file=result.launch_file.rsplit("/", 1)[-1]))
+            if result.launch_missing:
+                parts.append(t("fmap.launch_missing", count=len(result.launch_missing),
+                               names=", ".join(result.launch_missing[:5])))
+            if result.launch_unknown:
+                parts.append(t("fmap.launch_unknown", count=result.launch_unknown))
+        elif result.remapping_files:
             parts.append(t("fmap.remaps_ignored", count=len(result.remapping_files)))
         if result.unreadable:
             parts.append(t("fmap.unreadable", count=len(result.unreadable),
@@ -329,7 +359,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         if self.map is None:
             return
         # the real sizes: a long topic name makes a node wider than any fixed column
-        positions = graph_layout.layered(list(self._nodes), [(l.out_node, l.in_node) for l in self.map.links],
+        positions = graph_layout.layered(list(self._nodes), [(l.out_node, l.in_node) for l in self._shown().links],
                                          {i: node.view.height for i, node in self._nodes.items()},
                                          {i: node.view.width for i, node in self._nodes.items()})
         for file_id, (x, y) in positions.items():

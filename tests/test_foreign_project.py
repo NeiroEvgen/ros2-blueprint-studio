@@ -158,6 +158,19 @@ class TestScan:
         _, _, found = fp.scan_cpp('auto c = rclcpp_action::create_client<F>(n->a(), n->b(), n->c(), n->d(), "fib");')
         assert [(e.kind, e.name, e.resolved) for e in found] == [(fp.ACTION_CLIENT, "fib", True)]
 
+    @pytest.mark.parametrize("code, expected", [
+        ('p = std::make_unique<nav2_util::TwistPublisher>(node, "cmd_vel");', [(fp.PUB, "cmd_vel")]),
+        ('s = std::make_shared<a::b::CostmapSubscriber>(\n  node, "costmap", 1);', [(fp.SUB, "costmap")]),
+        ('auto s = nav2_util::TwistSubscriber(node, "cmd_vel", cb);', [(fp.SUB, "cmd_vel")]),
+        ('p = make_unique<DWBPublisher>(node, plugin_name_);', []),                  # a variable may be anything
+        ('auto n = std::make_shared<ImagePublisher>("camera_node");', []),           # a node name, not a topic
+        ('TwistPublisher(nav2::LifecycleNode::SharedPtr node, const std::string & topic);', []),
+        ('rclcpp::Publisher<M>::SharedPtr pub_;', []),
+    ])
+    def test_wrappers_only_with_a_node_and_a_literal(self, code, expected):
+        _, _, found = fp.scan_cpp(code)
+        assert [(e.kind, e.name) for e in found] == expected
+
     def test_action_methods_of_a_project_node_class(self):
         _, _, found = fp.scan_cpp('s_ = create_action_server<A>("plan", cb);\nc_ = node->create_action_client<A>("go");')
         assert [(e.kind, e.name, e.resolved) for e in found] == [

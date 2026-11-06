@@ -10,6 +10,7 @@ write_source (called by the map window only after the user chose a copy or the o
 No Qt, no docker.
 """
 import ast
+import functools
 import json
 import os
 import re
@@ -19,6 +20,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
 
+from core import foreign_launch
+from core.foreign_launch import join_namespace
 from core.workspace_manager import WorkspaceManager
 
 SKIP_DIRS = {".git", "build", "install", "log", "__pycache__", ".blueprint", "node_modules", ".vscode", ".idea"}
@@ -44,6 +47,7 @@ class Endpoint:
     resolved: bool
     msg_type: str = ""
     line: int = 0
+    original: str = ""     # the name in the code, if a launch file remapped it
 
     @property
     def port(self) -> str:
@@ -62,15 +66,19 @@ class ForeignNode:
     ros_name: str = ""
     endpoints: List[Endpoint] = field(default_factory=list)
     role: str = ROLE_NODE  # plugin: loaded into another process; helper: code that uses a node made elsewhere
+    namespace: str = ""    # from a launch file
+
+    def full_name(self, name: str) -> str:
+        """A ROS name as seen from this node: /absolute, relative to the namespace, ~/private."""
+        if name.startswith("/"):
+            return "/" + name.strip("/")
+        if name.startswith("~/"):
+            name = f"{self.ros_name or self.name}/{name[2:]}"
+        return join_namespace(self.namespace, name)
 
     def key(self, endpoint: Endpoint) -> Optional[str]:
         """Name used to match endpoints between nodes; None if it is not known."""
-        if not endpoint.resolved:
-            return None
-        name = endpoint.name
-        if name.startswith("~/"):
-            name = f"{self.ros_name or self.name}/{name[2:]}"
-        return "/" + name.strip("/")
+        return self.full_name(endpoint.name) if endpoint.resolved else None
 
 
 @dataclass
@@ -92,6 +100,12 @@ class ForeignMap:
     remapping_files: List[str] = field(default_factory=list)     # launch files whose remaps the map ignores
     unreadable: List[str] = field(default_factory=list)          # could not be parsed or too big
     launchers: List[str] = field(default_factory=list)           # main() that only starts a node from elsewhere
+    launches: Dict[str, foreign_launch.LaunchFile] = field(default_factory=dict)  # launch files that describe nodes
+    launch_targets: Dict[tuple, str] = field(default_factory=dict)  # (package, executable or class) -> node id
+    # filled by apply_launch only
+    launch_file: str = ""
+    launch_missing: List[str] = field(default_factory=list)      # started by it, but not found in this project
+    launch_unknown: int = 0                                      # entries with names computed at launch time
 
 
 # ---------- reading ----------
@@ -243,8 +257,11 @@ _CPP_CONSTANT = re.compile(
     r'(?:^|[;{}\n])\s*(?:static\s+|inline\s+|const\s+|constexpr\s+)*(?:std::string(?:_view)?|char\s*(?:const\s*)?\*|'
     r'char|auto)\s+(?:const\s+)?(\w+)(?:\[\])?\s*=\s*"([^"]*)"\s*;')
 _CPP_DEFINE = re.compile(r'^\s*#\s*define\s+(\w+)\s+"([^"]*)"', re.M)
+# a project's own wrapper: make_unique<nav2_util::TwistPublisher>(node, "cmd_vel")
+_CPP_WRAPPER = re.compile(r"\b(?:make_(?:unique|shared)\s*<\s*)?(?:\w+::)*\w*(Publisher|Subscriber)\s*>?\s*(?=\()")
 
 
+@functools.lru_cache(maxsize=4)     # a file is asked several times in a row: ports, classes, role
 def _strip_cpp_comments(text: str) -> str:
     """Comments become spaces, so strings stay intact and line numbers stay right."""
     out, i, n = [], 0, len(text)
@@ -368,6 +385,14 @@ def scan_cpp(text: str):
         else:
             name, resolved = " ".join(raw.split()), False
         endpoints.append(Endpoint(kind, name, resolved, msg_type.strip(), code.count("\n", 0, m.start()) + 1))
+    for m in _CPP_WRAPPER.finditer(code):
+        call = _balanced(code, m.end(), "(", ")")
+        args = _split_args(call[0]) if call else []
+        # only (node, "name"): a single literal may be a node name, a variable may be anything
+        literal = _CPP_LITERAL.match(args[1]) if len(args) >= 2 and not _CPP_LITERAL.match(args[0]) else None
+        if literal and literal.group(1):
+            kind = PUB if m.group(1) == "Publisher" else SUB
+            endpoints.append(Endpoint(kind, literal.group(1), True, "", code.count("\n", 0, m.start()) + 1))
     ros_name = _CPP_ROS_NAME.search(code)
     is_node = bool(endpoints) or bool(_CPP_NODE.search(code))
     return is_node, ros_name.group(1) if ros_name else "", endpoints
@@ -377,6 +402,7 @@ _CPP_PLUGIN = re.compile(r"\b(?:PLUGINLIB_EXPORT_CLASS|BT_REGISTER_NODES)\s*\(")
 _CPP_MAIN = re.compile(r"\bint\s+main\s*\(")
 _CPP_COMPONENT = re.compile(r"\bRCLCPP_COMPONENTS_REGISTER_NODE\s*\(")
 _CPP_CLASS = re.compile(r"\b(?:class|struct)\s+(?:\w+\s+)*?(\w+)\s*(?:final\s*)?:(?!:)\s*([^{;]+)\{")
+_CPP_STARTED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)\s*>")
 _PY_NODE = re.compile(r"^\s*class\s+\w+\s*\([^)]*\b(?:Node|LifecycleNode)\b|\bcreate_node\s*\(", re.M)
 
 
@@ -416,15 +442,30 @@ def cpp_role(text: str, ros_name: str, endpoints: list, has_node_class: Optional
 
 _CMAKE_ADD = re.compile(r"\badd_(executable|library)\s*\(\s*([^\s)]+)([^)]*)\)", re.I)
 _CMAKE_COMPONENT = re.compile(r"\brclcpp_components_register_node\s*\(\s*([^\s)]+)[^)]*?\bEXECUTABLE\s+([^\s)]+)", re.I)
+_CMAKE_PLUGIN = re.compile(r'\brclcpp_components_register_node\s*\([^)]*?\bPLUGIN\s+"([\w:]+)"[^)]*?\bEXECUTABLE\s+([^\s)]+)', re.I)
 _SETUP_SCRIPT = re.compile(r"""['"]\s*([\w.-]+)\s*=\s*([\w.]+)\s*:\s*\w+\s*['"]""")
+
+
+def _cmake_text(package_dir: str) -> str:
+    """CMakeLists.txt without comments and with simple variables filled in, or an empty string."""
+    path = os.path.join(package_dir, "CMakeLists.txt")
+    if not os.path.isfile(path):
+        return ""
+    text = re.sub(r"#[^\n]*", "", read_source(path)[0])
+    # set(executable_name controller_server), then add_executable(${executable_name} src/main.cpp)
+    variables = dict(re.findall(r"\bset\s*\(\s*(\w+)\s+([\w.-]+)\s*\)", text, re.I))
+    return re.sub(r"\$\{(\w+)\}", lambda m: variables.get(m.group(1), m.group(0)), text)
+
+
+def _cmake_components(package_dir: str) -> List[tuple]:
+    """(executable, short class name) of rclcpp_components_register_node(... PLUGIN "a::B" EXECUTABLE c)."""
+    return [(executable, plugin.split("::")[-1])
+            for plugin, executable in _CMAKE_PLUGIN.findall(_cmake_text(package_dir)) if "$" not in executable]
 
 
 def _cmake_executables(package_dir: str) -> Dict[str, str]:
     """Source path relative to the package -> executable name. Only literal names."""
-    path = os.path.join(package_dir, "CMakeLists.txt")
-    if not os.path.isfile(path):
-        return {}
-    text = re.sub(r"#[^\n]*", "", read_source(path)[0])
+    text = _cmake_text(package_dir)
     by_target: Dict[str, List[str]] = {}
     out: Dict[str, str] = {}
     for kind, target, rest in _CMAKE_ADD.findall(text):
@@ -538,6 +579,12 @@ def scan_project(root: str) -> ForeignMap:
                     os.path.basename(folder) == "launch" and lower.endswith((".py", ".xml", ".yaml"))):
                 result.launch_files.append(rel)
                 _check_remaps(full, rel, result)
+                try:
+                    described = foreign_launch.parse(rel, read_source(full)[0])
+                except OSError:
+                    continue
+                if described.entries or described.includes:
+                    result.launches[rel] = described
                 continue
             is_python = lower.endswith(".py") and name not in ("setup.py", "__init__.py", "conf.py")
             is_source = lower.endswith(CPP_SOURCES)
@@ -570,6 +617,7 @@ def scan_project(root: str) -> ForeignMap:
     by_stem: Dict[tuple, ForeignNode] = {}
     headers = []
     plugin_stems = set()       # the export macro may sit in a .cpp without ports, the ports in its header
+    started = []               # launchers: (package, executable, classes they start)
     for rel, full, text, package, stem_key, is_python, is_header, is_node, ros_name, endpoints in sources:
         if is_python:
             role = ROLE_NODE if _PY_NODE.search(text) else ROLE_HELPER
@@ -583,6 +631,11 @@ def scan_project(root: str) -> ForeignMap:
             continue
         if not is_python and role == ROLE_LAUNCHER and is_node:
             result.launchers.append(rel)
+            executable = executables.get(os.path.normpath(full))
+            if executable:
+                classes = [c.split("::")[-1] for c in _CPP_STARTED.findall(_strip_cpp_comments(text))
+                           if not c.startswith("rclcpp::")]
+                started.append((package, executable, classes))
             continue
         # a .cpp of a node class counts even without ports of its own: they may hide behind project wrappers
         if role is None or not (is_node or stem_key in process_stems):
@@ -604,8 +657,28 @@ def scan_project(root: str) -> ForeignMap:
         else:
             role = (ROLE_PLUGIN if stem_key in plugin_stems else
                     ROLE_NODE if stem_key in process_stems else ROLE_HELPER)
-            result.nodes.append(ForeignNode(rel, ros_name or stem_key[1], package, "cpp", rel, "", ros_name,
-                                            endpoints, role))
+            node = ForeignNode(rel, ros_name or stem_key[1], package, "cpp", rel, "", ros_name, endpoints, role)
+            result.nodes.append(node)
+            by_stem[stem_key] = node
+
+    # what a launch file names: an executable (often a launcher of a class declared elsewhere) or a class
+    targets = result.launch_targets
+    for node in result.nodes:
+        if node.executable:
+            targets[(node.package, node.executable)] = node.id
+    for stem_key, classes in classes_by_stem.items():
+        node = by_stem.get(stem_key)
+        if node is not None:
+            for class_name in classes:
+                targets.setdefault((node.package, class_name), node.id)
+    by_id = {node.id: node for node in result.nodes}
+    for package_dir, package in package_dirs.items():
+        started += [(package, executable, [class_name]) for executable, class_name in _cmake_components(package_dir)]
+    for package, executable, classes in started:
+        node_id = next((targets[(package, c)] for c in classes if (package, c) in targets), None)
+        if node_id is not None:
+            targets.setdefault((package, executable), node_id)
+            by_id[node_id].executable = by_id[node_id].executable or executable
 
     for node in result.nodes:
         unique, seen = [], set()
@@ -641,6 +714,78 @@ def find_links(nodes: List[ForeignNode]) -> List[Link]:
                 for other, target in inputs.get((LINK_PAIRS[endpoint.kind], node.key(endpoint)), []):
                     links.append(Link(node.id, endpoint.port, other.id, target.port, endpoint.kind))
     return links
+
+
+# ---------- applying a launch file ----------
+
+def _launch_entries(result: ForeignMap, rel: str, namespace="", remaps=(), seen=()):
+    """Entries of a file and of what it includes, with the scope of the include applied."""
+    described = result.launches.get(rel)
+    if described is None or rel in seen:
+        return [], []
+    seen = (*seen, rel)
+    entries, missing = [], []
+    for entry in described.entries:
+        entries.append(replace(entry, namespace=join_namespace(namespace, entry.namespace),
+                               remaps=[*remaps, *entry.remaps]))
+    folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    for include in described.includes:
+        candidates = [f for f in result.launch_files if f.rsplit("/", 1)[-1] == include.file]
+        # the package of an include is often a substitution: the same folder first, then a single match
+        target = next((f for f in candidates if f == f"{folder}/{include.file}"),
+                      candidates[0] if len(candidates) == 1 else None)
+        if target is None:
+            missing.append(include.file)
+            continue
+        inner, inner_missing = _launch_entries(result, target, join_namespace(namespace, include.namespace),
+                                               [*remaps, *include.remaps], seen)
+        entries += inner
+        missing += inner_missing
+    return entries, missing
+
+
+def _launch_target(result: ForeignMap, entry) -> Optional[str]:
+    if entry.plugin:
+        return result.launch_targets.get((entry.package, entry.plugin.split("::")[-1]))
+    found = result.launch_targets.get((entry.package, entry.executable))
+    if found:
+        return found
+    # no build file says which source it is: only an exact and unique match in the package, by file then by name
+    package_nodes = [n for n in result.nodes if n.package == entry.package]
+    by_file = [n.id for n in package_nodes if os.path.splitext(os.path.basename(n.file))[0] == entry.executable]
+    by_name = [n.id for n in package_nodes if entry.executable in (n.ros_name, n.name)]
+    return next((found[0] for found in (by_file, by_name) if len(found) == 1), None)
+
+
+def apply_launch(result: ForeignMap, rel: str) -> ForeignMap:
+    """
+    The map of what this launch file starts: only those nodes, with its names, namespaces and remaps.
+    A node started twice (for example with and without composition) keeps the first description.
+    """
+    entries, missing = _launch_entries(result, rel)
+    by_id = {n.id: n for n in result.nodes}
+    nodes: Dict[str, ForeignNode] = {}
+    unknown = 0
+    for entry in entries:
+        node_id = _launch_target(result, entry)
+        if node_id is None:
+            label = entry.plugin or entry.executable or entry.name
+            missing.append(f"{entry.package}/{label}")
+            continue
+        if node_id in nodes:
+            continue
+        unknown += not entry.known
+        base = by_id[node_id]
+        node = replace(base, name=entry.name or base.name, ros_name=entry.name or base.ros_name,
+                       namespace=entry.namespace, endpoints=[])
+        rules = {node.full_name(source): target for source, target in entry.remaps}
+        for endpoint in base.endpoints:
+            target = rules.get(node.full_name(endpoint.name)) if endpoint.resolved else None
+            node.endpoints.append(replace(endpoint, name=target, original=endpoint.name) if target else endpoint)
+        nodes[node_id] = node
+    shown = list(nodes.values())
+    return replace(result, nodes=shown, links=find_links(shown), launch_file=rel,
+                   launch_missing=list(dict.fromkeys(missing)), launch_unknown=unknown)
 
 
 # ---------- the copy and the original ----------
