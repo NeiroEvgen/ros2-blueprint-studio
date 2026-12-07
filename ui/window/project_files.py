@@ -5,9 +5,7 @@ from core import layout as project_layout
 from core.i18n import t
 
 class ProjectFilesMixin:
-    # Node types used for imported files.
-    # ⚠ There is no generic Python node: StringPub is used as a code container.
-    #   When PyCustomNode exists, change the identifier here.
+    # Default node types used for green-marked files.
     IMPORT_NODE_TYPES = {
         'cpp': 'ros.cpp.CppCustomNode',
         'python': 'ros.py.PyStringPubNode',
@@ -78,7 +76,10 @@ class ProjectFilesMixin:
                     code = f.read()
                 stem = os.path.splitext(filename)[0]
                 taken = len(graph.all_nodes())
-                node = graph.create_node(self.IMPORT_NODE_TYPES[lang], name=stem,
+                node_type = self.IMPORT_NODE_TYPES[lang]
+                if lang == 'python' and rel.startswith('foreign/'):
+                    node_type = 'ros.py.PyCustomNode'
+                node = graph.create_node(node_type, name=stem,
                                          pos=[(taken % 4) * 320, (taken // 4) * 220])
                 for prop, val in (('source_file', filename), ('bound_file', rel),
                                   ('code_content', code), ('code_sync_hash', code_hash(code))):

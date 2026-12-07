@@ -6,6 +6,13 @@ CONTAINER_PYTHON_DIR = "/root/ros2_ws/src/user_project/python"
 CONTAINER_PARAMS_FILE = "/root/ros2_ws/src/user_project/config/params.yaml"
 
 
+def _moved(node) -> bool:
+    """Code moved from another project (src/foreign/, code_transfer) keeps the ROS name its code gives:
+    other nodes of that project (a Nav2 lifecycle manager) find it by that name, not by the file name."""
+    rel = (node.get('relpath') or '').replace('\\', '/')
+    return rel.startswith(('foreign/', '../foreign/'))
+
+
 class LaunchCompiler:
     def __init__(self, scripts, package_name):
         self.scripts = scripts
@@ -33,7 +40,8 @@ class LaunchCompiler:
                 code += "    ld.add_action(Node(\n"
                 code += f"        package={r(self.package_name)},\n"
                 code += f"        executable={r(exec_name)},\n"
-                code += f"        name={r(exec_name)},\n"
+                if not _moved(node):
+                    code += f"        name={r(exec_name)},\n"
                 code += "        parameters=params,\n"
                 code += "        output='screen',\n"
                 code += "        emulate_tty=True\n"

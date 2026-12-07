@@ -430,12 +430,12 @@ class ProjectManager:
             NodeModel.set_property = orig_set
 
     def _restore_files_and_code(self, graph, files_map, src_dir):
-        """Restores node code by looking up files by node name."""
+        """Restore code from the bound path, or look up a legacy file by name."""
         for node in graph.all_nodes():
             if node.name() in files_map:  
                 fname = files_map[node.name()]
-                 # look in the language subfolders
-                possible_paths = [
+                bound = node.get_property('bound_file') if node.has_property('bound_file') else None
+                possible_paths = [os.path.join(src_dir, bound)] if bound else [
                     os.path.join(src_dir, "cpp", fname),
                     os.path.join(src_dir, "python", fname),
                     os.path.join(src_dir, fname)
@@ -443,7 +443,7 @@ class ProjectManager:
                 
                 found_path = None
                 for p in possible_paths:
-                    if os.path.exists(p):
+                    if os.path.isfile(p):
                         found_path = p
                         break
 
@@ -463,7 +463,7 @@ class ProjectManager:
                             node.set_property('code_sync_hash', node_sources.code_hash(text))
                     except Exception:
                         pass
-                else:
+                elif not bound:
                     node.set_property('code_content', "// Source file not found on disk.")
 
     def _restore_dynamic_ports(self, graph):

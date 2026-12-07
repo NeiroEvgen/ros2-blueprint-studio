@@ -13,6 +13,7 @@ import threading
 from NodeGraphQt import BaseNode, NodeGraph
 from PySide6 import QtCore, QtWidgets
 
+from core import code_transfer as ct
 from core import foreign_project as fp
 from core import graph_layout
 from core import live_graph
@@ -28,6 +29,8 @@ _LIVE_COLOR = (240, 180, 60)
 _NODE_COLORS = {"cpp": (45, 70, 110), "python": (45, 95, 70)}
 _ROLE_COLORS = {fp.ROLE_PLUGIN: (85, 65, 105), fp.ROLE_HELPER: (70, 72, 78), fp.ROLE_LIVE: (110, 85, 40)}
 _NODE_TYPE = "ros.foreign.ForeignMapNode"
+_LEVEL_COLORS = {ct.OK: "#5bbf7a", ct.WARN: "#e0a040", ct.DANGER: "#e06060"}
+_MAX_LISTED = 12
 # A map window is never garbage collected: destroying a NodeGraph together with its window corrupted
 # the heap (0xC0000374, a crash some time later). A closed window only clears its canvas.
 _KEEP_ALIVE = []
@@ -94,6 +97,149 @@ class SlideConfirmDialog(QtWidgets.QDialog):
         layout.addWidget(buttons)
 
 
+class LiveRunDialog(SlideConfirmDialog):
+    """The warning before running foreign code, with what the run needs. A wrong argument keeps the dialog open."""
+
+    def __init__(self, title, text, hint, launch_args="", fake_tf=False, parent=None, root=None):
+        super().__init__(title, text, hint, parent)
+        self.root = root
+        layout = self.layout()
+        self.ed_args = QtWidgets.QLineEdit(launch_args)
+        self.ed_args.setPlaceholderText(t("fmap.live_args_hint"))
+        self.ed_args.setToolTip(t("fmap.live_args_tip"))
+        self.chk_fake_tf = QtWidgets.QCheckBox(t("fmap.live_fake_tf"))
+        self.chk_fake_tf.setToolTip(t("fmap.live_fake_tf_tip"))
+        self.chk_fake_tf.setChecked(fake_tf)
+        self.lbl_error = QtWidgets.QLabel()
+        self.lbl_error.setStyleSheet("color: #e06060;")
+        self.lbl_error.setWordWrap(True)
+        self.lbl_error.hide()
+        for position, widget in enumerate((QtWidgets.QLabel(t("fmap.live_args")), self.ed_args, self.chk_fake_tf,
+                                           self.lbl_error), start=1):
+            layout.insertWidget(position, widget)
+        self.launch_args = []
+
+    def accept(self):
+        try:
+            self.launch_args = live_graph.parse_launch_args(self.ed_args.text())
+        except ValueError as e:     # also an unclosed quote
+            self._refuse(t("fmap.live_args_bad", text=e))
+            return
+        missing = live_graph.missing_src_paths(self.launch_args, self.root) if self.root else []
+        if missing:
+            path, suggestion = missing[0]
+            self._refuse(t("fmap.live_args_no_file_hint", path=path, suggestion=suggestion) if suggestion
+                         else t("fmap.live_args_no_file", path=path))
+            return
+        super().accept()
+
+    def _refuse(self, text):
+        self.lbl_error.setText(text)
+        self.lbl_error.show()
+        self.slider.setValue(0)
+
+
+def transfer_report(plan):
+    """The report before moving a node: what gets copied, what it depends on, what Studio cannot know."""
+    lines = [t("fmap.transfer_files", count=len(plan.files), target=f"src/{plan.target}/")]
+    lines += [f"    {f}" for f in plan.files[:_MAX_LISTED]]
+    if len(plan.files) > _MAX_LISTED:
+        lines.append("    …")
+    if plan.license_files:
+        lines.append(t("fmap.transfer_license_files",
+                       files=", ".join(f.rsplit("/", 1)[-1] for f in plan.license_files)))
+    if plan.entry and plan.entry_copy != plan.entry:
+        lines.append(t("fmap.transfer_entry_renamed", entry=plan.entry, copy=plan.entry_copy))
+    lines.append("")
+    if plan.deps:
+        lines.append(t("fmap.transfer_deps", names=", ".join(plan.deps)))
+    if plan.project_deps:
+        lines.append(t("fmap.transfer_project_deps", names=", ".join(plan.project_deps)))
+    if plan.declared_only:
+        lines.append(t("fmap.transfer_declared_only", names=", ".join(plan.declared_only)))
+    if plan.unknown_includes:
+        lines.append(t("fmap.transfer_unknown", names=", ".join(plan.unknown_includes)))
+    if plan.missing:
+        lines.append(t("fmap.transfer_missing", items="; ".join(plan.missing[:5])))
+    for note in plan.notes:
+        lines.append(t(f"fmap.transfer_note_{note}"))
+    if plan.entry:
+        topics = ", ".join(f"{'→' if p['mode'] == 'pub' else '←'} {p['topic']}" for p in plan.ports)
+        lines.append(t("fmap.transfer_ports", ports=topics or "—"))
+        if plan.other_interfaces:
+            lines.append(t("fmap.transfer_no_service_ports", count=plan.other_interfaces))
+    return "\n".join(lines)
+
+
+def batch_report(plans):
+    if len(plans) == 1:
+        return transfer_report(plans[0])
+    return "\n\n".join(f"━━ {plan.node_name} ({plan.package})\n{transfer_report(plan)}" for plan in plans)
+
+
+def license_report(plans):
+    """(text, level): the licenses of the moved nodes' packages and of the project packages they depend on."""
+    if not isinstance(plans, (list, tuple)):
+        plans = [plans]
+    own_packages = {plan.package for plan in plans}
+    lines, shown = [], set()
+    for plan in plans:
+        own = plan.license
+        if own.package in shown:
+            continue
+        shown.add(own.package)
+        lines.append(t("fmap.license_own", package=own.package, license=own.shown or t("fmap.license_not_found")))
+        if own.file:
+            lines.append(t("fmap.license_file", file=own.file) + (f" ({own.file_id})" if own.file_id else ""))
+        if own.notice:
+            lines.append(t("fmap.license_notice", file=own.notice))
+        lines += [t(f"fmap.license_problem_{problem}") for problem in own.problems]
+    for plan in plans:
+        for dep in plan.licenses[1:]:
+            if dep.package in shown or dep.package in own_packages:
+                continue
+            shown.add(dep.package)
+            problems = "".join(f" {t('fmap.license_short_' + p)}" for p in dep.problems)
+            lines.append(t("fmap.license_dep", package=dep.package,
+                           license=dep.shown or t("fmap.license_not_found")) + problems)
+    lines.append(t("fmap.license_disclaimer"))
+    levels = [plan.level for plan in plans]
+    level = ct.DANGER if ct.DANGER in levels else ct.WARN if ct.WARN in levels else ct.OK
+    return "\n".join(lines), level
+
+
+class TransferDialog(SlideConfirmDialog):
+    """What moving nodes takes and under which licenses; copying needs the slider.
+    Several nodes may also be packed into one super node."""
+
+    def __init__(self, plans, parent=None):
+        plans = plans if isinstance(plans, (list, tuple)) else [plans]
+        if len(plans) == 1:
+            plan = plans[0]
+            title = t("fmap.transfer_title", name=plan.node_name)
+            text = t("fmap.transfer_text", name=plan.node_name, package=plan.package, language=plan.language)
+        else:
+            title = t("fmap.transfer_title_many", count=len(plans))
+            text = t("fmap.transfer_text_many", count=len(plans), names=", ".join(p.node_name for p in plans))
+        super().__init__(title, text, t("fmap.transfer_hint"), parent)
+        self.setMinimumWidth(640)
+        self.chk_group = QtWidgets.QCheckBox(t("fmap.transfer_group"))
+        self.chk_group.setToolTip(t("fmap.transfer_group_tip"))
+        self.chk_group.setVisible(len(plans) > 1)
+        self.report = QtWidgets.QPlainTextEdit(batch_report(plans))
+        self.report.setReadOnly(True)
+        self.report.setMinimumHeight(220)
+        text, self.level = license_report(plans)
+        color = _LEVEL_COLORS[self.level]
+        self.lbl_license = QtWidgets.QLabel(text)
+        self.lbl_license.setWordWrap(True)
+        self.lbl_license.setStyleSheet(f"color: {color}; border: 1px solid {color}; padding: 6px;")
+        layout = self.layout()
+        layout.insertWidget(1, self.report, 1)
+        layout.insertWidget(2, self.lbl_license)
+        layout.insertWidget(3, self.chk_group)
+
+
 def _digest(path):
     with open(path, "rb") as f:
         return hashlib.sha1(f.read()).hexdigest()
@@ -102,8 +248,13 @@ def _digest(path):
 class ForeignMapWindow(QtWidgets.QMainWindow):
     log = QtCore.Signal(str)
 
-    def __init__(self, path, parent=None):
+    # nodes were copied into this Studio project: (project, {"nodes": [...], "group": name or ""})
+    transferred = QtCore.Signal(str, object)
+
+    def __init__(self, path, parent=None, target=None):
+        """target: () -> (Studio project folder, its languages) or None: where a node can be moved."""
         super().__init__(parent)
+        self._target = target
         _KEEP_ALIVE.append(self)
         self.resize(1400, 850)
         self.root = os.path.abspath(path)
@@ -120,6 +271,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self._dirty = False
         self._live = {}                   # launch file -> what was seen when it really ran
         self._live_run = None             # the run in progress
+        self._live_settings = {}          # launch file -> (arguments as typed, fake transforms)
         self._build()
         self._update_mode()
         self.rescan()
@@ -131,6 +283,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.graph.set_acyclic(False)
         self.graph.register_node(ForeignMapNode)
         self.graph.node_double_clicked.connect(self.open_node)
+        self.graph.node_selection_changed.connect(self._update_transfer_button)
 
         central = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(central)
@@ -162,6 +315,10 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.chk_only_processes.setToolTip(t("fmap.only_processes_tip"))
         self.chk_only_processes.toggled.connect(self._on_filter_changed)
         bar.addWidget(self.chk_only_processes)
+        self.chk_hide_lifecycle = QtWidgets.QCheckBox(t("fmap.hide_lifecycle"))
+        self.chk_hide_lifecycle.setToolTip(t("fmap.hide_lifecycle_tip"))
+        self.chk_hide_lifecycle.toggled.connect(self._on_filter_changed)
+        bar.addWidget(self.chk_hide_lifecycle)
         self.chk_only_linked = QtWidgets.QCheckBox(t("fmap.only_linked"))
         self.chk_only_linked.setToolTip(t("fmap.only_linked_tip"))
         self.chk_only_linked.toggled.connect(self._on_filter_changed)
@@ -194,6 +351,11 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self.btn_save = QtWidgets.QPushButton(t("fmap.save"))
         self.btn_save.clicked.connect(self.save_file)
         buttons.addWidget(self.btn_save)
+        self.btn_transfer = QtWidgets.QPushButton(t("fmap.transfer"))
+        self.btn_transfer.setToolTip(t("fmap.transfer_tip"))
+        self.btn_transfer.setEnabled(False)
+        self.btn_transfer.clicked.connect(self.transfer_node)
+        buttons.addWidget(self.btn_transfer)
         side_layout.addLayout(buttons)
         split.addWidget(side)
         split.setStretchFactor(0, 3)
@@ -273,12 +435,15 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         current, hidden = fp.apply_launch(self.map, launch) if launch else self.map, []
         if launch in self._live:
             current = live_graph.merge_live(current, self._live[launch])
-        for box, keep, key in ((self.chk_hide_tests, fp.without_tests, "fmap.tests_hidden"),
-                               (self.chk_only_processes, fp.only_processes, "fmap.non_processes_hidden"),
-                               (self.chk_only_linked, fp.only_linked, "fmap.lonely_hidden")):
+        nodes, wires = (lambda m: len(m.nodes)), (lambda m: len(m.links))
+        for box, keep, key, count in (
+                (self.chk_hide_tests, fp.without_tests, "fmap.tests_hidden", nodes),
+                (self.chk_only_processes, fp.only_processes, "fmap.non_processes_hidden", nodes),
+                (self.chk_hide_lifecycle, fp.without_lifecycle_management, "fmap.lifecycle_hidden", wires),
+                (self.chk_only_linked, fp.only_linked, "fmap.lonely_hidden", nodes)):
             if box.isChecked():
                 filtered = keep(current)
-                hidden.append((key, len(current.nodes) - len(filtered.nodes)))
+                hidden.append((key, count(current) - count(filtered)))
                 current = filtered
         return current, hidden
 
@@ -357,9 +522,11 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         for endpoint in item.endpoints:
             where = f":{endpoint.line}" if endpoint.line else ""
             state = "" if endpoint.resolved else " " + t("fmap.tip_unresolved")
-            if endpoint.original:
+            if endpoint.live and endpoint.original:
+                state += " " + t("fmap.tip_live_resolved", code=endpoint.original)
+            elif endpoint.original:
                 state += " " + t("fmap.tip_remapped", name=endpoint.original)
-            if endpoint.live:
+            elif endpoint.live:
                 state += " " + t("fmap.tip_live_port")
             lines.append(f"{endpoint.kind} {endpoint.name} {endpoint.msg_type} {where}{state}")
         return "\n".join(lines)
@@ -385,8 +552,18 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         elif result.remapping_files:
             parts.append(t("fmap.remaps_ignored", count=len(result.remapping_files)))
         if result.live_file:
-            parts.append(t("fmap.live_applied", seen=result.live_seen, links=result.live_new_links)
-                         if result.live_seen else t("fmap.live_nothing_seen"))
+            if result.live_seen:
+                parts.append(t("fmap.live_applied", seen=result.live_seen, links=result.live_new_links))
+            elif result.live_missing_args:
+                parts.append(t("fmap.live_missing_args", names=", ".join(result.live_missing_args)))
+            else:
+                parts.append(t("fmap.live_nothing_seen"))
+            if result.live_error_count and not result.live_missing_args:
+                parts.append(t("fmap.live_errors", count=result.live_error_count, first=result.live_first_error))
+            if result.live_fake_tf:
+                parts.append(t("fmap.live_fake_tf_note"))
+            if result.live_deps_failed:
+                parts.append(t("fmap.live_deps_failed"))
             if result.live_external:
                 parts.append(t("fmap.live_external", count=len(result.live_external),
                                names=", ".join(result.live_external[:5])))
@@ -427,9 +604,11 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
             self._stop_live()
             return
         launch = self.cmb_launch.currentData()
-        if not launch or not self._confirm_live(launch):
+        settings = self._confirm_live(launch) if launch else None
+        if not settings:
             return
-        run = self._live_run = live_graph.LiveRun(self.root, launch)
+        launch_args, fake_tf = settings
+        run = self._live_run = live_graph.LiveRun(self.root, launch, launch_args=launch_args, fake_tf=fake_tf)
         self._update_live_button()
         self.lbl_summary.setText(t("fmap.live_running", file=launch.rsplit("/", 1)[-1]))
 
@@ -443,9 +622,14 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
                           on_line=self.log.emit, parent=self)
 
     def _confirm_live(self, launch):
-        dialog = SlideConfirmDialog(t("fmap.live_title"), t("fmap.live_text", file=launch, path=self.root),
-                                    t("fmap.live_slide"), self)
-        return dialog.exec() == QtWidgets.QDialog.Accepted
+        """(launch arguments, fake transforms), or None if the user did not agree. Remembered per launch file."""
+        text, fake_tf = self._live_settings.get(launch, ("", False))
+        dialog = LiveRunDialog(t("fmap.live_title"), t("fmap.live_text", file=launch, path=self.root),
+                               t("fmap.live_slide"), text, fake_tf, self, root=self.root)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        self._live_settings[launch] = (dialog.ed_args.text(), dialog.chk_fake_tf.isChecked())
+        return dialog.launch_args, dialog.chk_fake_tf.isChecked()
 
     def _stop_live(self):
         """`docker rm` can take seconds, and a hung engine much longer: not on the UI thread."""
@@ -460,7 +644,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         if isinstance(result, live_graph.LiveError):
             self._show_live_error(t(f"fmap.live_error_{result.code}", detail=result.detail))
             return
-        for line in result.launch_log:
+        for line in result.launch_errors + result.launch_log:
             self.log.emit(line)
         self._live[result.launch_file] = result
         self._on_filter_changed(None)
@@ -529,6 +713,113 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self._loading = False
         self._set_dirty(False)
         self.lbl_file.setText(rel)
+        self._update_transfer_button()
+
+    def _current_node(self):
+        if self.map is None or not self._current:
+            return None
+        return next((n for n in self.map.nodes if n.id == self._current and n.package), None)
+
+    def _selected_nodes(self):
+        """Map nodes selected on the canvas that have code in this folder."""
+        if self.map is None:
+            return []
+        selected = {id(node.view) for node in self.graph.selected_nodes()}
+        ids = [file_id for file_id, node in self._nodes.items() if id(node.view) in selected]
+        by_id = {n.id: n for n in self.map.nodes if n.package}
+        return [by_id[i] for i in ids if i in by_id]
+
+    def _transfer_candidates(self):
+        """The selected nodes, or the one open in the editor."""
+        selected = self._selected_nodes()
+        if selected:
+            return selected
+        node = self._current_node()
+        return [node] if node is not None else []
+
+    def _update_transfer_button(self, *_args):
+        count = len(self._transfer_candidates())
+        self.btn_transfer.setEnabled(count > 0)
+        self.btn_transfer.setText(t("fmap.transfer_many", count=count) if count > 1 else t("fmap.transfer"))
+
+    # ---------- moving a node into Studio ----------
+
+    def transfer_node(self):
+        nodes = self._transfer_candidates()
+        if not nodes:
+            return
+        target = self._target() if self._target else None
+        if not target:
+            self._transfer_refused(t("fmap.transfer_no_project"))
+            return
+        project, languages = target
+        foreign_language = next((n.language for n in nodes if n.language not in languages), None)
+        if foreign_language:
+            self._transfer_refused(t("fmap.transfer_language", language=foreign_language))
+            return
+        shown = self._shown()
+        try:
+            plans = [ct.plan_transfer(self.map, node.id, shown) for node in nodes]
+        except (KeyError, ValueError, OSError) as e:
+            self._transfer_refused(t("fmap.transfer_failed", error=e))
+            return
+        dialog = TransferDialog(plans, self)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        replace = False
+        clashes = sorted({rel for plan in plans for rel in ct.conflicts(project, plan)})
+        if clashes:
+            listed = "\n".join(clashes[:_MAX_LISTED]) + ("\n…" if len(clashes) > _MAX_LISTED else "")
+            answer = QtWidgets.QMessageBox.question(
+                self, t("fmap.transfer_conflict_title"),
+                t("fmap.transfer_conflict_text", count=len(clashes), files=listed),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel,
+                QtWidgets.QMessageBox.No)
+            if answer == QtWidgets.QMessageBox.Cancel:
+                return
+            replace = answer == QtWidgets.QMessageBox.Yes
+        moved = []
+        for plan in plans:
+            try:
+                result = ct.apply_transfer(project, plan, replace=replace)
+            except OSError as e:
+                self._transfer_refused(t("fmap.transfer_failed", error=e))
+                continue
+            self._log_transfer(plan, result)
+            if result.green:
+                node = self._nodes.get(plan.node)
+                moved.append({"entry": result.green[0], "language": plan.language, "ros_name": plan.ros_name,
+                              "ports": plan.ports, "pos": list(node.pos()) if node is not None else [0, 0]})
+        if len(plans) > 1:
+            self.lbl_summary.setText(t("fmap.transfer_done_many", count=len(plans)))
+        group = ""
+        if dialog.chk_group.isChecked() and len(moved) > 1:
+            packages = {plan.package for plan in plans}
+            group = packages.pop() if len(packages) == 1 else os.path.basename(self.origin.rstrip("/\\"))
+        self.transferred.emit(project, {"nodes": moved, "group": group})
+
+    def _transfer_refused(self, text):
+        self.lbl_summary.setText(text)
+        self.log.emit(text)
+
+    def _log_transfer(self, plan, result):
+        done = t("fmap.transfer_done", name=plan.node_name, count=len(result.added) + len(result.replaced),
+                 target=f"src/{plan.target}/", license=plan.license.shown or t("fmap.license_not_found"))
+        lines = [done]
+        for key, files in (("fmap.transfer_identical", result.identical), ("fmap.transfer_kept", result.kept)):
+            if files:
+                lines.append(t(key, count=len(files), files=", ".join(files[:5])))
+        if result.green:
+            lines.append(t("fmap.transfer_green", file=result.green[0]))
+        elif "no_main" in plan.notes:
+            lines.append(t("fmap.transfer_note_no_main"))
+        if result.trash_dir:
+            lines.append(t("fmap.transfer_trash", path=result.trash_dir))
+        for rel, error in result.failed.items():
+            lines.append(t("fmap.transfer_file_failed", file=rel, error=error))
+        self.lbl_summary.setText(done)
+        for line in lines:
+            self.log.emit(line)
 
     def _close_file(self):
         self._current = None
@@ -539,6 +830,7 @@ class ForeignMapWindow(QtWidgets.QMainWindow):
         self._loading = False
         self._set_dirty(False)
         self.lbl_file.setText(t("fmap.pick_node"))
+        self._update_transfer_button()
 
     def _on_text_changed(self):
         # compares the text: the highlighter, started a moment after loading, also fires this signal

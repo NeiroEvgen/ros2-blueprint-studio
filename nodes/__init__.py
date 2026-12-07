@@ -3,7 +3,7 @@ from .templates import TEMPLATES
 from .base import MSG_COLORS
 
 # node classes
-from nodes.library.py_basic import PyStringPubNode, PyStringSubNode, PyServiceServerNode, PyServiceClientNode
+from nodes.library.py_basic import PyCustomNode, PyStringPubNode, PyStringSubNode, PyServiceServerNode, PyServiceClientNode
 from nodes.library.cpp_basic import CppStringPubNode, CppStringSubNode, CppCustomNode
 from nodes.library.py_logic import PyTimerNode, PyPrintNode
 
@@ -17,6 +17,7 @@ from .library.cpp_basic import CppLifecycleCustomNode, CppServiceServerNode, Cpp
 
 REGISTERED_NODES= [
     PyStringPubNode, PyStringSubNode, PyServiceServerNode, PyServiceClientNode, PyTimerNode, PyPrintNode,
+    PyCustomNode,
     CppStringPubNode, CppStringSubNode, CppServiceServerNode, CppServiceClientNode,
     CppTimerNode, CppPrintNode, CppCustomNode, CppLifecycleCustomNode,
     MonitorNode, RosGroupNode, SubGraphInputNode, SubGraphOutputNode, NoteNode, FileNode

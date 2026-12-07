@@ -116,6 +116,11 @@ class ForeignMap:
     live_new_links: int = 0
     live_not_seen: List[str] = field(default_factory=list)       # on the map, but not seen running
     live_external: List[str] = field(default_factory=list)       # seen running, no source in this folder
+    live_deps_failed: bool = False                               # rosdep could not install everything
+    live_fake_tf: bool = False                                   # the run used transforms Studio made up
+    live_missing_args: List[str] = field(default_factory=list)   # the launch file refused to start without them
+    live_error_count: int = 0                                    # ERROR and FATAL lines in the log of the run
+    live_first_error: str = ""
     live_not_built: List[str] = field(default_factory=list)      # packages of this folder the build did not produce
 
 
@@ -543,6 +548,24 @@ def without_tests(result: ForeignMap) -> ForeignMap:
 def only_processes(result: ForeignMap) -> ForeignMap:
     """The same map without plugins and helper code, and without their wires."""
     return _keeping(result, [n for n in result.nodes if n.role in (ROLE_NODE, ROLE_LIVE)])
+
+
+LIFECYCLE_SERVICES = ("change_state", "get_state", "get_available_states", "get_available_transitions",
+                      "get_transition_graph")
+
+
+def is_lifecycle_management(kind: str, name: str) -> bool:
+    """A lifecycle manager asking or switching a node's state: real, but on a big map it hides the design."""
+    return kind in (SERVICE, CLIENT) and name.rsplit("/", 1)[-1] in LIFECYCLE_SERVICES
+
+
+def without_lifecycle_management(result: ForeignMap) -> ForeignMap:
+    """The same map without the ports and wires that manage lifecycle states."""
+    nodes = [replace(n, endpoints=[e for e in n.endpoints if not is_lifecycle_management(e.kind, e.name)])
+             for n in result.nodes]
+    ports = {(n.id, e.port) for n in nodes for e in n.endpoints}
+    return replace(result, nodes=nodes, links=[l for l in result.links
+                                               if (l.out_node, l.out_port) in ports and (l.in_node, l.in_port) in ports])
 
 
 def only_linked(result: ForeignMap) -> ForeignMap:

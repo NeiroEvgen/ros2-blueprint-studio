@@ -216,6 +216,56 @@ def create_group_from_selection(graph, name="SubGraph", color=(50, 50, 50)):
     
     return group_node, "OK"
 
+def expose_ports(graph, group_node, nodes):
+    """
+    Gives a super node outer ports for its children: every output (a topic may be read outside too) and
+    every input nothing inside feeds. One outer port per name: two children reading 'scan' share In_scan.
+    For a group made of nodes with no wires outside yet (moved from another project), which
+    create_group_from_selection leaves without ports. Returns the number of outer ports added.
+    """
+    gid = group_node.get_property('group_uid')
+    links = dict(group_node.get_property('port_links') or {})
+    internal = list(group_node.get_property('internal_nodes') or [])
+    terminals = {}
+    added = 0
+    for node in nodes:
+        for direction, ports in (("out", node.output_ports()), ("in", node.input_ports())):
+            for port in ports:
+                if direction == "in" and port.connected_ports():
+                    continue
+                ext = f"{'Out' if direction == 'out' else 'In'}_{port.name()}"
+                terminal = terminals.get(ext)
+                if terminal is None:
+                    if (group_node.get_output(ext) if direction == "out" else group_node.get_input(ext)):
+                        continue                      # the group has this port already
+                    color = port.color
+                    if direction == "out":
+                        group_node.add_output(ext, color=color)
+                        terminal = graph.create_node('ros.nodes.internal.SubGraphOutputNode',
+                                                     pos=[node.pos()[0] + 200, node.pos()[1]])
+                    else:
+                        group_node.add_input(ext, color=color)
+                        terminal = graph.create_node('ros.nodes.internal.SubGraphInputNode',
+                                                     pos=[node.pos()[0] - 200, node.pos()[1]])
+                    terminal.set_name(ext)
+                    terminal.set_property('group_uid', gid)
+                    terminal.set_property('parent_group_id', gid)
+                    terminal.set_property('linked_port', ext)
+                    terminal.view.setVisible(False)
+                    internal.append(terminal.id)
+                    terminals[ext] = terminal
+                    links[ext] = {"direction": direction, "terminal_id": terminal.id,
+                                  "internal_node_id": node.id, "internal_port": port.name()}
+                    added += 1
+                if direction == "out":
+                    port.connect_to(terminal.get_input('in'))
+                else:
+                    terminal.get_output('out').connect_to(port)
+    group_node.set_property('internal_nodes', internal)
+    group_node.set_property('port_links', links)
+    return added
+
+
 # === 3. RESTORE AFTER LOAD/PASTE ===
 def fix_group_after_load(graph, loaded_nodes):
     """

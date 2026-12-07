@@ -1,8 +1,11 @@
 """The live graph: the container is locked down, its result is added to the map and failures are not hidden."""
 import io
 import os
+import re
+import shlex
 import shutil
 import subprocess
+from dataclasses import replace
 
 import pytest
 
@@ -115,6 +118,11 @@ class TestRun:
         assert report.launch_log == ["[talker] hi"]
         assert lines == ["Starting >>> p"]
 
+    def test_terminal_colors_do_not_reach_the_log(self, tmp_path, fake_docker):
+        report, _ = self.run(tmp_path, fake_docker, "STUDIO_BUILD_EXIT 0\nSTUDIO_BUILT p\nSTUDIO_LAUNCH_LOG\n"
+                             "\x1b[34m\x1b[1mManaged nodes are active\x1b[0m\x1b[0m\n")
+        assert report.launch_log == ["Managed nodes are active"]
+
     def test_a_leftover_container_is_removed_first(self, tmp_path, fake_docker):
         self.run(tmp_path, fake_docker, "STUDIO_BUILD_EXIT 0\nSTUDIO_BUILT p\n")
         assert ["docker", "rm", "-f", lg.container_name(str(tmp_path))] in fake_docker["calls"]
@@ -163,14 +171,311 @@ class TestRun:
         assert caught.value.code == "no_docker"
 
 
+class TestDependencies:
+    @pytest.fixture
+    def docker_state(self, monkeypatch):
+        """Records every docker call; each container answers with the next code from state['codes']."""
+        state = {"image": False, "commit": True, "codes": [0, 0], "calls": [], "popens": []}
+        run_output = "STUDIO_BUILD_EXIT 0\nSTUDIO_BUILT p\n"
+
+        def fake_run(argv, **kw):
+            state["calls"].append(argv)
+            code = 0
+            if argv[1:3] == ["image", "inspect"]:
+                code = 0 if state["image"] else 1
+            elif argv[1] == "commit":
+                code = 0 if state["commit"] else 1
+            return subprocess.CompletedProcess(argv, code, stdout=str(8 * 1024 ** 3), stderr="")
+
+        def fake_popen(argv, **kw):
+            state["popens"].append(argv)
+            return FakeProc(run_output if "--network" in argv else "installing\n", state["codes"][len(state["popens"]) - 1])
+
+        monkeypatch.setattr(lg.subprocess, "run", fake_run)
+        monkeypatch.setattr(lg.subprocess, "Popen", fake_popen)
+        return state
+
+    def commits(self, state):
+        return [c[-1] for c in state["calls"] if c[1] == "commit"]
+
+    def test_dependencies_then_build_in_the_image_with_them(self, tmp_path, docker_state):
+        report = lg.LiveRun(str(tmp_path), "a.py").run()
+        tag = lg.deps_tag(str(tmp_path))
+        deps, build = docker_state["popens"]
+        assert "--network" not in deps and "rosdep install" in deps[-1]
+        assert self.commits(docker_state) == [tag]
+        assert tag in build and lg.IMAGE not in build
+        assert not report.deps_failed
+
+    def test_only_the_dependency_step_has_network(self, tmp_path, docker_state):
+        lg.LiveRun(str(tmp_path), "a.py").run()
+        deps, build = docker_state["popens"]
+        assert build[build.index("--network") + 1] == "none" and "--cap-drop" in build
+        assert f"{tmp_path}:/src:ro" in deps    # the sources are read-only there too
+        assert not any(m.endswith(":/ws") for m in deps)
+
+    def test_the_dependency_step_does_not_run_project_code(self):
+        script = lg.deps_script()
+        assert "colcon" not in script and "ros2 " not in script and "/src/" not in script
+
+    def test_tests_dependencies_are_not_installed(self):
+        assert "-t test" not in lg.deps_script() and "-t exec" in lg.deps_script()
+
+    def test_a_ready_image_is_not_made_again(self, tmp_path, docker_state):
+        docker_state["image"] = True
+        docker_state["codes"] = [0]
+        lg.LiveRun(str(tmp_path), "a.py").run()
+        assert len(docker_state["popens"]) == 1 and self.commits(docker_state) == []
+
+    def test_a_failure_is_reported_and_not_cached(self, tmp_path, docker_state):
+        docker_state["codes"] = [1, 0]
+        report = lg.LiveRun(str(tmp_path), "a.py").run()
+        tag = lg.deps_tag(str(tmp_path))
+        assert report.deps_failed and self.commits(docker_state) == [f"{tag}-partial"]
+        assert f"{tag}-partial" in docker_state["popens"][1]
+
+    def test_a_failed_commit_falls_back_to_the_base_image(self, tmp_path, docker_state):
+        docker_state["commit"] = False
+        lg.LiveRun(str(tmp_path), "a.py").run()
+        assert lg.IMAGE in docker_state["popens"][1]
+
+    def test_tag_follows_package_xml_only(self, tmp_path):
+        (tmp_path / "p").mkdir()
+        (tmp_path / "p" / "package.xml").write_text("<a/>")
+        first = lg.deps_tag(str(tmp_path))
+        (tmp_path / "p" / "code.py").write_text("x")
+        assert lg.deps_tag(str(tmp_path)) == first
+        (tmp_path / "p" / "package.xml").write_text("<b/>")
+        assert lg.deps_tag(str(tmp_path)) != first
+
+    def test_tag_is_valid_for_docker(self, tmp_path):
+        assert re.fullmatch(r"[a-z0-9-]+:[a-z0-9]+", lg.deps_tag(str(tmp_path)))
+
+    def test_deps_failure_reaches_the_summary(self):
+        got = lg.merge_live(fp.ForeignMap(root=""), lg.LiveReport("a.py", deps_failed=True))
+        assert got.live_deps_failed
+
+
+class TestLaunchArguments:
+    def test_parsed_with_quotes(self):
+        assert lg.parse_launch_args("map:=/src/a.yaml  name:='a b'") == ["map:=/src/a.yaml", "name:=a b"]
+
+    def test_empty(self):
+        assert lg.parse_launch_args("") == [] and lg.parse_launch_args("   ") == []
+
+    @pytest.mark.parametrize("text", ["map", "--evil", ":=x", "a:=b; rm", "'unclosed"])
+    def test_anything_else_is_refused(self, text):
+        with pytest.raises(ValueError):
+            lg.parse_launch_args(text)
+
+    def test_a_value_cannot_break_out_of_the_command(self):
+        args = lg.parse_launch_args("""map:='$(boom); rm -rf /'""")
+        line = next(s for s in lg.run_script("a.py", launch_args=args).splitlines() if s.startswith("ros2 launch"))
+        assert shlex.split(line)[:4] == ["ros2", "launch", "/src/a.py", "map:=$(boom); rm -rf /"]
+
+    def test_they_reach_the_container(self, tmp_path):
+        argv = lg.LiveRun(str(tmp_path), "a.py", launch_args=["map:=/src/m.yaml"]).argv(1024 ** 3)
+        assert "ros2 launch /src/a.py map:=/src/m.yaml >" in argv[-2]
+
+    def test_a_missing_argument_is_named(self):
+        line = "[ERROR] [launch]: Included launch description missing required argument 'map' (description: 'x'), given: []"
+        got = lg.merge_live(fp.ForeignMap(root=""), lg.LiveReport("a.py", launch_log=[line, line]))
+        assert got.live_missing_args == ["map"]
+
+
+def unknown(kind, text):
+    return fp.Endpoint(kind, text, False)
+
+
+def merged_ports(node, *live):
+    got = lg.merge_live(fp.ForeignMap(root="", nodes=[node]), report_of(live_node(f"/{node.name}", **dict(live))))
+    return [(e.kind, e.name, e.resolved, e.original) for e in got.nodes[0].endpoints]
+
+
+class TestUnknownPortsGetLiveNames:
+    def test_by_a_name_in_the_code_text_the_longest_wins(self):
+        # nav2 map_server: load_map also contains map, both are live services
+        node = static_node("map_server", unknown(fp.SERVICE, "service_prefix + load_map_service_name_"))
+        got = merged_ports(node, ("services", [["/map_server/load_map", ["t"]], ["/map_server/map", ["t"]]]))
+        assert (fp.SERVICE, "/map_server/load_map", True, "service_prefix + load_map_service_name_") in got
+        assert all(name != "service_prefix + load_map_service_name_" for _k, name, _r, _o in got)
+
+    def test_one_left_on_each_side(self):
+        # nav2 map_server: '? topic_name' and /map
+        node = static_node("map_server", unknown(fp.PUB, "topic_name"))
+        assert merged_ports(node, ("publishers", [["/map", ["t"]]])) == [(fp.PUB, "/map", True, "topic_name")]
+
+    def test_both_rules_together(self):
+        node = static_node("map_server", unknown(fp.SERVICE, "prefix + load_map_name_"), unknown(fp.SERVICE, "name_"))
+        got = merged_ports(node, ("services", [["/map_server/load_map", ["t"]], ["/map_server/map", ["t"]],
+                                               ["/map_server/change_state", ["t"]]]))
+        assert {(n, o) for _k, n, _r, o in got if o} == {("/map_server/load_map", "prefix + load_map_name_"),
+                                                          ("/map_server/map", "name_")}
+
+    def test_two_left_are_not_guessed(self):
+        node = static_node("n", unknown(fp.SUB, "a_"), unknown(fp.SUB, "b_"))
+        got = merged_ports(node, ("subscribers", [["/x", ["t"]], ["/y", ["t"]]]))
+        assert sum(not r for _k, _n, r, _o in got) == 2
+
+    def test_one_unknown_and_two_live_are_not_guessed(self):
+        node = static_node("n", unknown(fp.SUB, "topic_"))
+        got = merged_ports(node, ("subscribers", [["/x", ["t"]], ["/y", ["t"]]]))
+        assert (fp.SUB, "topic_", False, "") in got
+
+    def test_ports_ros_makes_itself_do_not_count(self):
+        node = static_node("n", unknown(fp.SERVICE, "name_"))
+        got = merged_ports(node, ("services", [["/n/x", ["t"]], ["/n/change_state", ["t"]]]),
+                           ("clients", [["/other/change_state", ["t"]]]))
+        assert (fp.SERVICE, "/n/x", True, "name_") in got
+
+    def test_another_kind_is_never_taken(self):
+        node = static_node("n", unknown(fp.PUB, "map_topic_"))
+        got = merged_ports(node, ("subscribers", [["/map", ["t"]]]))
+        assert (fp.PUB, "map_topic_", False, "") in got
+
+    def test_a_short_name_is_not_matched_by_text(self):
+        node = static_node("n", unknown(fp.SUB, "go_topic_"), unknown(fp.SUB, "other_"))
+        got = merged_ports(node, ("subscribers", [["/go", ["t"]], ["/z", ["t"]]]))
+        assert sum(not r for _k, _n, r, _o in got) == 2
+
+    def test_a_port_the_code_names_elsewhere_is_one_port(self):
+        # nav2 controller_server: 'speed_limit' and '? speed_limit_topic'
+        node = static_node("n", fp.Endpoint(fp.SUB, "speed_limit", True), unknown(fp.SUB, "speed_limit_topic"))
+        assert merged_ports(node, ("subscribers", [["/speed_limit", ["t"]]])) == [(fp.SUB, "speed_limit", True, "")]
+
+    def test_a_resolved_port_gets_its_wire(self):
+        pub = static_node("pub", unknown(fp.PUB, "topic_name"))
+        sub = static_node("sub", fp.Endpoint(fp.SUB, "/map", True))
+        got = lg.merge_live(fp.ForeignMap(root="", nodes=[pub, sub]),
+                            report_of(live_node("/pub", publishers=[["/map", ["t"]]]), live_node("/sub", subscribers=[["/map", ["t"]]])))
+        assert [(l.out_node, l.in_node, l.live) for l in got.links] == [("pub.py", "sub.py", True)]
+
+
+class TestLifecycleManagement:
+    def make(self):
+        manager = static_node("manager", fp.Endpoint(fp.CLIENT, "/n/change_state", True),
+                              fp.Endpoint(fp.CLIENT, "/n/get_state", True), fp.Endpoint(fp.SERVICE, "manage_nodes", True))
+        node = static_node("n", fp.Endpoint(fp.SERVICE, "/n/change_state", True), fp.Endpoint(fp.SERVICE, "~/get_state", True),
+                           fp.Endpoint(fp.PUB, "chatter", True), fp.Endpoint(fp.PUB, "/n/transition_event", True))
+        node.ros_name = "n"
+        nodes = [manager, node]
+        return fp.ForeignMap(root="", nodes=nodes, links=fp.find_links(nodes))
+
+    def test_management_wires_and_ports_go(self):
+        shown = self.make()
+        assert len(shown.links) == 2
+        got = fp.without_lifecycle_management(shown)
+        assert got.links == []
+        assert [e.name for n in got.nodes for e in n.endpoints] == ["manage_nodes", "chatter", "/n/transition_event"]
+
+    def test_other_wires_stay(self):
+        shown = self.make()
+        listener = static_node("listener", fp.Endpoint(fp.SUB, "chatter", True))
+        nodes = [*shown.nodes, listener]
+        got = fp.without_lifecycle_management(replace(shown, nodes=nodes, links=fp.find_links(nodes)))
+        assert [(l.out_node, l.in_node) for l in got.links] == [("n.py", "listener.py")]
+
+    def test_a_name_that_only_ends_alike_stays(self):
+        node = static_node("n", fp.Endpoint(fp.SERVICE, "exchange_state", True))
+        assert fp.without_lifecycle_management(fp.ForeignMap(root="", nodes=[node])).nodes[0].endpoints
+
+    def test_the_original_map_is_not_changed(self):
+        shown = self.make()
+        fp.without_lifecycle_management(shown)
+        assert len(shown.links) == 2 and len(shown.nodes[0].endpoints) == 3
+
+
+class TestSrcPaths:
+    @pytest.fixture
+    def project(self, tmp_path):
+        (tmp_path / "outer" / "maps").mkdir(parents=True)
+        (tmp_path / "outer" / "maps" / "world.yaml").write_text("x")
+        return str(tmp_path)
+
+    def test_an_existing_file_passes(self, project):
+        assert lg.missing_src_paths(["map:=/src/outer/maps/world.yaml"], project) == []
+
+    def test_a_missing_file_gets_the_only_candidate(self, project):
+        # the real mistake: a path written for the inner folder while the outer one is open
+        assert lg.missing_src_paths(["map:=/src/maps/world.yaml"], project) == [
+            ("/src/maps/world.yaml", "/src/outer/maps/world.yaml")]
+
+    def test_two_candidates_are_not_guessed(self, project, tmp_path):
+        (tmp_path / "other").mkdir()
+        (tmp_path / "other" / "world.yaml").write_text("x")
+        assert lg.missing_src_paths(["map:=/src/world.yaml"], project) == [("/src/world.yaml", "")]
+
+    def test_no_candidate(self, project):
+        assert lg.missing_src_paths(["map:=/src/none.yaml"], project) == [("/src/none.yaml", "")]
+
+    @pytest.mark.parametrize("arg", ["use_sim_time:=true", "map:=/opt/ros/humble/share/m.yaml", "map:=/ws/install/m.yaml"])
+    def test_other_values_are_not_checked(self, project, arg):
+        assert lg.missing_src_paths([arg], project) == []
+
+
+class TestLaunchErrors:
+    def test_errors_come_from_the_whole_log(self):
+        script = lg.run_script("a.py")
+        assert script.index("grep -cE") < script.index("STUDIO_LAUNCH_LOG")
+        assert f"head -n {lg.MAX_LAUNCH_ERRORS}" in script
+
+    @pytest.mark.parametrize("line,expected", [
+        ("[container-1] [ERROR] [179.5] [map_io]: Failed to load", "map_io: Failed to load"),
+        ("[container-1] [FATAL] [179.5] [map_server]: No error state", "map_server: No error state"),
+        ("[ERROR] [launch]: Caught exception", "launch: Caught exception"),
+        ("[ERROR] plain text", "plain text")])
+    def test_first_error_is_readable(self, line, expected):
+        assert lg.first_error(["[INFO] [x]: fine", line, "[ERROR] [y]: later"]) == expected
+
+    def test_a_long_error_is_cut(self):
+        assert len(lg.first_error(["[ERROR] [a]: " + "x" * 500])) == 200
+
+    def test_no_errors(self):
+        assert lg.first_error([]) == "" and lg.first_error(["[INFO] [a]: fine"]) == ""
+
+    def test_read_from_the_run(self, tmp_path, fake_docker):
+        fake_docker["text"] = ("STUDIO_BUILD_EXIT 0\nSTUDIO_BUILT p\nSTUDIO_ERROR_COUNT 7\n[ERROR] [a]: one\n"
+                               "[FATAL] [b]: two\nSTUDIO_LAUNCH_LOG\n[INFO] tail\n")
+        lines = []
+        report = lg.LiveRun(str(tmp_path), "a.py").run(lines.append)
+        assert report.error_count == 7 and report.launch_errors == ["[ERROR] [a]: one", "[FATAL] [b]: two"]
+        assert report.launch_log == ["[INFO] tail"] and lines == []
+
+    def test_they_reach_the_map(self):
+        got = lg.merge_live(fp.ForeignMap(root=""), lg.LiveReport("a.py", error_count=2, launch_errors=["[ERROR] [a]: b"]))
+        assert (got.live_error_count, got.live_first_error) == (2, "a: b")
+
+
+class TestFakeTransforms:
+    def test_off_by_default(self):
+        assert "static_transform_publisher" not in lg.run_script("a.py")
+
+    def test_they_start_before_the_launch_file(self):
+        script = lg.run_script("a.py", fake_tf=True)
+        assert script.index("--frame-id map --child-frame-id odom") < script.index("ros2 launch")
+        assert "--frame-id odom --child-frame-id base_link" in script
+
+    def test_their_nodes_stay_off_the_map(self):
+        got = lg.visible_nodes([live_node(f"/{lg.FAKE_TF_PREFIX}0", publishers=[["/tf_static", ["t"]]]),
+                                live_node("/real", subscribers=[["/tf_static", ["t"]]])])
+        assert list(got) == ["/real"]
+
+    def test_the_map_says_they_were_used(self, tmp_path, fake_docker):
+        fake_docker["text"] = "STUDIO_BUILD_EXIT 0\nSTUDIO_BUILT p\n"
+        report = lg.LiveRun(str(tmp_path), "a.py", fake_tf=True).run()
+        assert lg.merge_live(fp.ForeignMap(root=""), report).live_fake_tf
+
+
 class TestRemoveBuilds:
-    def fake(self, monkeypatch, listing="", in_use=(), list_code=0):
+    def fake(self, monkeypatch, listing="", in_use=(), list_code=0, images=""):
         calls = []
 
         def run(argv, **kw):
             calls.append(argv)
             if argv[:3] == ["docker", "volume", "ls"]:
                 return subprocess.CompletedProcess(argv, list_code, stdout=listing, stderr="engine down")
+            if argv[:2] == ["docker", "images"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=images, stderr="")
             return subprocess.CompletedProcess(argv, 1 if argv[-1] in in_use else 0, stdout="", stderr="")
         monkeypatch.setattr(lg.subprocess, "run", run)
         return calls
@@ -179,6 +484,12 @@ class TestRemoveBuilds:
         calls = self.fake(monkeypatch, "studio_live_ws_a\nmy_studio_live_ws_data\nstudio_live_ws_b\n")
         assert lg.remove_builds() == 2
         assert [c[-1] for c in calls if c[:3] == ["docker", "volume", "rm"]] == ["studio_live_ws_a", "studio_live_ws_b"]
+
+    def test_dependency_images_go_too(self, monkeypatch):
+        calls = self.fake(monkeypatch, images=f"{lg.DEPS_REPOSITORY}:abc\n{lg.DEPS_REPOSITORY}:abc-partial\nother:1\n")
+        assert lg.remove_builds() == 2
+        assert [c[-1] for c in calls if c[:2] == ["docker", "rmi"]] == [f"{lg.DEPS_REPOSITORY}:abc",
+                                                                       f"{lg.DEPS_REPOSITORY}:abc-partial"]
 
     def test_a_volume_in_use_is_not_counted(self, monkeypatch):
         self.fake(monkeypatch, "studio_live_ws_a\nstudio_live_ws_b\n", in_use=("studio_live_ws_a",))
@@ -192,6 +503,12 @@ class TestRemoveBuilds:
 
 
 class TestVisibleNodes:
+    def test_the_bond_heartbeat_is_not_a_connection(self):
+        # Nav2: 8 nodes on /bond gave 64 wires of everyone to everyone
+        got = lg.visible_nodes([live_node("/a", publishers=[["/bond", ["bond/msg/Status"]]],
+                                          subscribers=[["/bond", ["bond/msg/Status"]]])])
+        assert got == {"/a": []}
+
     def test_helper_nodes_and_noise_topics_go(self):
         got = lg.visible_nodes([live_node("/launch_ros_48", clients=[["/x/change_state", ["t"]]]),
                                 live_node("/talker", publishers=[["/rosout", ["t"]], ["/parameter_events", ["t"]],
@@ -395,7 +712,8 @@ def _image_ready():
 
 
 @pytest.mark.skipif(not _image_ready(), reason=f"Docker with the {lg.IMAGE} image is not available")
-def test_real_build_and_run_find_a_wire_the_code_hides(tmp_path):
+def test_real_build_and_run_find_a_wire_the_code_hides(tmp_path, monkeypatch):
+    monkeypatch.setattr(lg.LiveRun, "_prepare_image", lambda self, memory, emit: (lg.IMAGE, False))  # tests stay offline
     package = tmp_path / "livepkg"
     (package / "livepkg").mkdir(parents=True)
     (package / "resource").mkdir()
@@ -472,6 +790,115 @@ class TestWindow:
         assert "2" in window.lbl_summary.text()
         window.cmb_launch.setCurrentIndex(0)
         assert "live:/robot_state_publisher" not in window._nodes
+
+    def dialog(self, **kw):
+        from ui.foreign_map_window import LiveRunDialog
+        return LiveRunDialog("t", "text", "hint", **kw)
+
+    def test_a_bad_argument_keeps_the_dialog_open(self, window):
+        dialog = self.dialog()
+        dialog.ed_args.setText("no_value")
+        dialog.slider.setValue(100)
+        dialog.accept()
+        assert dialog.result() != QtWidgets.QDialog.Accepted
+        assert dialog.slider.value() == 0 and "no_value" in dialog.lbl_error.text()
+
+    def test_a_missing_file_keeps_the_dialog_open_and_suggests(self, window, tmp_path):
+        (tmp_path / "maps").mkdir()
+        (tmp_path / "maps" / "world.yaml").write_text("x")
+        dialog = self.dialog(root=str(tmp_path))
+        dialog.ed_args.setText("map:=/src/world.yaml")
+        dialog.slider.setValue(100)
+        dialog.accept()
+        assert dialog.result() != QtWidgets.QDialog.Accepted and dialog.slider.value() == 0
+        assert "/src/maps/world.yaml" in dialog.lbl_error.text()
+        dialog.ed_args.setText("map:=/src/maps/world.yaml")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.Accepted
+
+    def test_the_window_gives_the_dialog_its_folder(self, window, monkeypatch):
+        from ui import foreign_map_window as module
+        seen = []
+
+        def run(dialog):
+            seen.append(dialog.root)
+            return QtWidgets.QDialog.Rejected
+        monkeypatch.setattr(module.LiveRunDialog, "exec", run)
+        window._confirm_live("x.py")
+        assert seen == [window.root]
+
+    def test_errors_of_the_run_are_in_the_summary(self, window):
+        self.choose(window)
+        window._on_live_done(lg.LiveReport("pkg/launch/a.launch.py", built=["pkg"], error_count=7,
+                                           nodes=[live_node("/talker")], launch_errors=["[ERROR] [map_io]: Failed"]))
+        text = window.lbl_summary.text()
+        assert "errors (7)" in text and "map_io: Failed" in text
+
+    def test_lifecycle_box_hides_management_wires_and_counts_them(self, window):
+        self.choose(window)
+        window._on_live_done(lg.LiveReport("pkg/launch/a.launch.py", built=["pkg"], nodes=[
+            live_node("/talker", services=[["/talker/change_state", ["t"]]]),
+            live_node("/manager", clients=[["/talker/change_state", ["t"]]])]))
+        assert window._shown().links
+        window.chk_hide_lifecycle.setChecked(True)
+        assert window._shown().links == []
+        assert "Lifecycle management wires hidden: 1" in window.lbl_summary.text()
+
+    def test_a_resolved_port_says_where_its_name_came_from(self, window):
+        endpoint = fp.Endpoint(fp.PUB, "/map", True, live=True, original="topic_name")
+        assert "in the code: topic_name" in window._tooltip(static_node("n", endpoint))
+
+    def test_a_clean_run_shows_no_error_line(self, window):
+        self.choose(window)
+        window._on_live_done(lg.LiveReport("pkg/launch/a.launch.py", built=["pkg"], nodes=[live_node("/talker")]))
+        assert "errors (" not in window.lbl_summary.text()
+
+    def test_good_arguments_are_accepted(self, window):
+        dialog = self.dialog()
+        dialog.ed_args.setText("map:=/src/m.yaml")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.Accepted and dialog.launch_args == ["map:=/src/m.yaml"]
+
+    def test_dialog_warns_and_transforms_are_off_by_default(self, window):
+        dialog = self.dialog()
+        assert not dialog.chk_fake_tf.isChecked() and dialog.ed_args.text() == ""
+
+    def test_settings_are_remembered_for_that_launch_file(self, window, monkeypatch):
+        from ui import foreign_map_window as module
+        seen = []
+
+        def run(dialog):
+            seen.append((dialog.ed_args.text(), dialog.chk_fake_tf.isChecked()))
+            dialog.ed_args.setText("a:=1")
+            dialog.chk_fake_tf.setChecked(True)
+            dialog.accept()
+            return dialog.result()
+        monkeypatch.setattr(module.LiveRunDialog, "exec", run)
+        assert window._confirm_live("x.py") == (["a:=1"], True)
+        window._confirm_live("x.py")
+        window._confirm_live("other.py")
+        assert seen == [("", False), ("a:=1", True), ("", False)]
+
+    def test_chosen_settings_reach_the_run(self, window, monkeypatch):
+        self.choose(window)
+        monkeypatch.setattr(window, "_confirm_live", lambda launch: (["a:=1"], True))
+        made = {}
+
+        def run(self_run, emit):
+            made.update(args=self_run.launch_args, tf=self_run.fake_tf)
+            raise lg.LiveError("cancelled")
+        monkeypatch.setattr(lg.LiveRun, "run", run)
+        window.toggle_live()
+        window._tasks.wait_all(5000)
+        QtWidgets.QApplication.processEvents()
+        assert made == {"args": ["a:=1"], "tf": True}
+
+    def test_summary_names_the_missing_argument_and_the_made_up_transforms(self, window):
+        self.choose(window)
+        window._on_live_done(lg.LiveReport("pkg/launch/a.launch.py", built=["pkg"], fake_tf=True,
+                                           launch_log=["missing required argument 'map' (x)"]))
+        text = window.lbl_summary.text()
+        assert "it needs arguments: map" in text and "without a real robot" in text
 
     def test_a_new_wire_is_yellow_and_an_old_one_is_not(self, window):
         from ui.foreign_map_window import _LIVE_COLOR
